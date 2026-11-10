@@ -82,7 +82,8 @@ function M.run(G, opts)
   r['loaded.jit'] = (loaded and loaded.jit ~= nil) and 'yes' or 'no'
   r['loaded.bit'] = (loaded and loaded.bit ~= nil) and 'yes' or 'no'
   -- An ffi written in Lua is another loader's stand-in (it can't reach memory), not the real one. string.dump takes
-  -- only a Lua function (debug, the other way to tell, is only there on the game's non-release builds).
+  -- only a Lua function; without it, debug.getinfo tells the same (the live game has debug: my hang watchdog runs on
+  -- its sethook).
   local f, dbg = rawget(G, 'ffi') or (loaded and loaded.ffi), rawget(G, 'debug')
   local str = rawget(G, 'string')
   local dump = type(str) == 'table' and rawget(str, 'dump') or nil

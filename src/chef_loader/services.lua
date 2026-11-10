@@ -511,6 +511,7 @@ function M.install(ctx)
     return true
   end
   local shared = {}
+  svc.share_said = { n = 0 }                -- (chef.share's lines said: name|old owner|new owner -> true; n of them)
   local subs = {}                           -- event -> { { owner, fn, on, errors }, ... }
   -- Ended subscriptions leave the lists right away, except while an emit is walking them: then at the end of it.
   local emitting, stale = 0, {}
@@ -1054,10 +1055,20 @@ function M.install(ctx)
     end
     function chef.load(key, default) return get(owner, key, default) end
     -- shared values and events
+    -- (I log another mod's name taken over once per name and pair of mods, svc.share_said: two mods writing one name
+    -- every frame would fill the log to its cap, and my own lines after it would be lost. 64 such lines a launch at
+    -- most, the last one saying so)
     function chef.share(name, value)
       if type(name) ~= 'string' or a.on == false then return false end
       local was = shared[name]
-      if was and was.owner ~= owner then log(fmt('[%s] replaced shared "%s" (it was %s\'s)', owner, name, was.owner)) end
+      if was and was.owner ~= owner then
+        local said, k = svc.share_said, name .. '|' .. was.owner .. '|' .. owner
+        if not said[k] and said.n < 64 then
+          said[k], said.n = true, said.n + 1
+          log(fmt('[%s] replaced shared "%s" (it was %s\'s)%s', owner, name, was.owner,
+            said.n == 64 and '; no more of these are logged this launch' or ''))
+        end
+      end
       shared[name] = { owner = owner, value = value }
       return true
     end
@@ -1103,8 +1114,11 @@ function M.install(ctx)
       return other.module
     end
     -- the options menu: a group under the mod's title (chef.title, or its name)
-    -- (a title set after the first option renames the group it made)
+    -- (a title set after the first option renames the group it made. A copy that stopped renames nothing: the entry is
+    -- its next copy's once the mod restarts, and a held function of the old one would rename that. A paused one still
+    -- does: it's the copy that carries on)
     function chef.title(t)
+      if a.on == false and not a.paused then return end
       if type(t) ~= 'string' then return end
       title = t
       local g = group(owner, t)
@@ -1215,7 +1229,10 @@ function M.install(ctx)
     -- once (mods may read their .log .txt .json .csv .dat .ini .marker .fatal files there); it's %LOCALAPPDATA% whenever
     -- that isn't the loader's folder now, nil while the loader still keeps its files there (or can't find it)
     chef.previous_directory = ctx.OLD_DIR and ctx.OLD_DIR:gsub('\\$', '') or nil
+    -- (a copy that stopped opens no log: a held function of it can still run, and the file would stay held for a mod
+    -- that's gone. A paused one still does)
     function chef.own_log(name)
+      if a.on == false and not a.paused then return false, 'the mod is off' end
       if type(name) ~= 'string' or not name:match('^[%w_%-]+$') or #name > 48 or name:lower():find('^chef_loader') then
         return false, 'log names are letters, digits, _ - (48 at most), and not chef_loader'
       end
@@ -1443,13 +1460,18 @@ function M.install(ctx)
     settle(best.mod)
     reset_tail(best.mod)
   end
-  -- A mod another loader runs (the loader's starter.left_rows, once at start-up): an entry in my list with one row and
+  -- A mod another loader runs (the loader's starter.left_rows, at start-up): an entry in my list with one row and
   -- nothing to change, no switch, no reset, no status. The row is its label alone (r.ro), so a language's text and a long
   -- loader's name get the row's whole width at any size; a search finds it as any row, and the keys only move and go
   -- back. Drawn as a button is, with no value: a frame pays for nothing else.
+  -- (left_rows runs once more after the boots' init when a boot stub I left mods to ran: a mod that has its row keeps
+  -- that row, with what's known now)
   function svc.mod_left(name, label, hint)
     local r = add_row('loader', name, svc.short_title(name), '#left', { type = 'button', label = label, hint = hint })
-    if r then r.ro = true end
+    if r then
+      r.ro = true
+      if r.spec.label ~= label or r.spec.hint ~= hint then r.spec.label, r.spec.hint = label, hint; ver.layout = ver.layout + 1 end
+    end
   end
   -- a mod's name as its entry in the list shows it: its title (chef.title), else its short name with spaces
   function svc.mod_title(name)
@@ -2001,9 +2023,10 @@ function M.install(ctx)
     glyph_cache[key] = out
     return out
   end
-  -- draws one at x, y (its bottom left), 9 c pixels square, its colors from col (the look's: the compact one scales
-  -- their alpha by its opacity; ctx.color when none); returns its width. Its four colors are made once in a frame the
-  -- menu draws, for the look drawing (nav.gcol, emptied in menu_frame just before it draws), not once a glyph.
+  -- draws one at x, y (its bottom left), 9 c pixels square, its colors from col (ctx.color in both looks, and when
+  -- none: the compact look's opacity fades only its backgrounds, so a glyph stays solid); returns its width. Its four
+  -- colors are made once in a frame the menu draws, for the look drawing (nav.gcol, emptied in menu_frame just before
+  -- it draws), not once a glyph.
   nav.gcol = { col = nil }
   function nav.glyph(what, x, y, c, layer, col)
     local g = GLYPH_OF[what]
@@ -2641,9 +2664,10 @@ function M.install(ctx)
   -- error stay in view the longest; then why goes, then the state word, never cut. The pieces as drawn, their places
   -- and their whole width (r.sp_w) are worked out only when the line was made again (nav.status: at most once a second)
   -- or its room, size or font changed, and kept on the switch row
-  -- (r.sp_*): a frame only draws them. col: the look's color function (the compact look's takes its opacity); faint:
-  -- the preview's (the colors fainter, as its text is). ec: the compact look's yellow bar, where colored words don't
-  -- read: the state word in c (the bar's dim ink) as the rest, a new error in ec (a dark red), an old one in c.
+  -- (r.sp_*): a frame only draws them. col: the look's color function, ctx.color in both looks (the compact look's
+  -- opacity fades only its backgrounds, so the words stay solid); faint: the preview's (the colors fainter, as its text
+  -- is). ec: the compact look's yellow bar, where colored words don't read: the state word in c (the bar's dim ink) as
+  -- the rest, a new error in ec (a dark red), an old one in c.
   -- Returns where it starts (xe: nothing drawn), for the bar's state dot before it.
   function nav.status_draw(r, xe, ty, room, px, P, c, col, faint, layer, ec)
     nav.status(r)
@@ -2904,8 +2928,11 @@ function M.install(ctx)
       end
       return false
     end
-    for ch in typed:gmatch('[%w ]') do
-      if #menu.search < 20 then menu.search = menu.search .. ch:lower(); menu.sel, menu.top = 2, 1 end
+    -- (only with something typed: gmatch makes a closure, and most frames of the typing bring no letter)
+    if typed ~= '' then
+      for ch in typed:gmatch('[%w ]') do
+        if #menu.search < 20 then menu.search = menu.search .. ch:lower(); menu.sel, menu.top = 2, 1 end
+      end
     end
     local stop, off = pressed('enter') or pressed('escape'), 0
     for i = 1, raw and #raw or 0 do
@@ -2940,6 +2967,30 @@ function M.install(ctx)
     local s = P((word and ((ctx.tr or text_of)(word) .. ' ') or '') .. '/' .. menu.search .. (menu.typing and '_' or ''))
     if ctx.tr_keep then ctx.tr_keep(s) end
     return s
+  end
+  -- The compact header's search line (s) cut to its room from the front: its end is where the letters go in and where
+  -- Backspace takes them off, so that's what stays in view, '...' where its start was (after the '/' that marks the
+  -- search). One that fits is drawn whole; one with no room for '/...' and a letter is cut as any text is (fit). Kept on
+  -- nav (nav.sf_*) by the line, its room and nav.fk: the header draws every frame, and a cut measures a few texts.
+  function nav.search_fit(s, px, room, fit)
+    if nav.sf_s == s and nav.sf_r == room and nav.sf_k == nav.fk then return nav.sf_o end
+    local tw, keep, o = ctx.text_width, ctx.tr_keep, s
+    if tw(s, px) > room then
+      local slash = s:sub(1, 1) == '/'
+      local pre = slash and '/...' or '...'
+      -- (the first letter kept: the least one whose rest fits after pre; #s + 1 keeps none)
+      local lo, hi = slash and 2 or 1, #s + 1
+      while lo < hi do
+        local mid = floor((lo + hi) / 2)
+        local t = pre .. s:sub(mid)
+        if keep then keep(t) end
+        if tw(t, px) <= room then hi = mid else lo = mid + 1 end
+      end
+      o = lo <= #s and pre .. (s:sub(lo):gsub('^%s+', '')) or fit(s, px, room)
+      if keep then keep(o) end
+    end
+    nav.sf_s, nav.sf_r, nav.sf_k, nav.sf_o = s, room, nav.fk, o
+    return o
   end
   -- a mod opened (from the list's line `back`): the cursor on its first row, past any heading
   local function open_group(back, g)
@@ -3351,8 +3402,8 @@ function M.install(ctx)
     ctx.rect(x0, y0 - ph, b, ph, fr, top + 3); ctx.rect(x0 + pw - b, y0 - ph, b, ph, fr, top + 3)
     ctx.rect(x0, y0 - hb, pw, hb, yellow, top + 1)
     local head = menu.group and text_of(menu.group.title) or 'MOD OPTIONS'
-    local right = fit((menu.typing or menu.search ~= '') and nav.search_line(P)
-      or P(menu_key.value ~= 'off' and menu_key.value or ''), px, floor(inner * 0.45))
+    local right = (menu.typing or menu.search ~= '') and nav.search_fit(nav.search_line(P), px, floor(inner * 0.45), fit)
+      or fit(P(menu_key.value ~= 'off' and menu_key.value or ''), px, floor(inner * 0.45))
     local rw = right ~= '' and tw(right, px) or 0
     local hw = inner - rw - (rw > 0 and 4 * px or 0)
     local hr = hw                              -- (the title's room: a mod's status gets its room first)

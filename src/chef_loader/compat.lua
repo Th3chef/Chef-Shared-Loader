@@ -16,10 +16,13 @@ local M = { version = '0.1.0' }
 ---------------------------------------------------------------------------------------------------
 
 local TWO32, TWO31 = 4294967296, 2147483648
--- Adding and subtracting 2^52 + 2^51 rounds to the nearest integer with ties to even. That's the
--- same trick LuaJIT uses inside bit.tobit, so 2.5 -> 2 and 3.5 -> 4 match it exactly.
--- It holds for |x| < 2^51; nothing a mod passes to bit should get anywhere near that.
-local ROUND = 6755399441055744
+-- LuaJIT's bit.tobit adds 2^52 + 2^51 and keeps the low 32 bits of the double's mantissa. For |x| < 2^51 the sum
+-- lands in 2^52 .. 2^53, where a double's step is 1: the add rounds to the nearest integer with ties to even (2.5 -> 2,
+-- 3.5 -> 4), and those low bits are x mod 2^32, which taking the sum back off and a % give me. Outside that the step
+-- isn't 1 and the low bits are the mantissa's, not x's: halving or doubling the sum back into 2^52 .. 2^53 (exact, it
+-- only moves the exponent) gives the whole 53-bit mantissa, and its low 32 bits are LuaJIT's answer. That's what an
+-- FNV hash written the LuaJIT way, bit.tobit(h * 16777619), needs: its product passes 2^53.
+local ROUND, TWO52, TWO53 = 6755399441055744, 4503599627370496, 9007199254740992
 
 -- I work in unsigned 0 .. 2^32-1 internally and only convert to signed on the way out.
 -- A missing value (nil, the usual mistake) is a bad argument at the mod's own line: level 3 is the caller of the bit
@@ -27,9 +30,13 @@ local ROUND = 6755399441055744
 -- more on the cheap calls, and anything else that isn't a number is rare enough to raise the arithmetic error below.
 local function tou(x)
   if x == nil then error('bad argument to bit (number expected, got nil)', 3) end
-  x = ((x + ROUND) - ROUND) % TWO32
-  if x ~= x then return 0 end -- NaN and +-inf come out as 0, like LuaJIT
-  return x
+  local y = x + ROUND
+  if y >= TWO52 and y < TWO53 then return (y - ROUND) % TWO32 end
+  if y - y ~= 0 then return 0 end -- NaN and +-inf come out as 0, like LuaJIT
+  if y < 0 then y = -y end -- (a negative sum's mantissa is its size's)
+  while y >= TWO53 do y = y / 2 end
+  while y < TWO52 and y > 0 do y = y * 2 end
+  return y % TWO32
 end
 
 local function tos(u)
@@ -106,7 +113,7 @@ local function fold(op2)
     r = op2(r, tou(y))
     local n = select('#', ...)
     if n > 0 then
-      -- PERF: the extra operands through select, not { ... } (a table per call is garbage on every call)
+      -- the extra operands through select, not { ... } (a table per call is garbage on every call)
       for i = 1, n do r = op2(r, tou((select(i, ...)))) end
     end
     return tos(r)

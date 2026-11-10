@@ -461,10 +461,12 @@ end
 M.SAVE_CAP = 256 * 1024
 -- Bounded by what it writes, whatever it's given: tables shared at every level are written once per path, so seen (which
 -- only stops a table inside itself) doesn't hold the time down. Every piece of text is counted and past the cap it stops,
--- a long string before %q doubles it, a table with more keys than can fit before it's sorted (a key is 9 bytes at
--- least: 'k = 1,' and its line).
+-- a long string before %q doubles it, and keys before they're sorted: counted across the whole call, each at the least
+-- it writes (a string key its own bytes and 8 more, 'k = 1,' and its line; a number key 9), so a table that fits always
+-- passes and no pile of keys gets sorted past what the cap holds. Sorted with Lua's own compare, numbers before strings:
+-- no Lua runs per comparison.
 function M.serialize(v)
-  local out, seen, size = {}, {}, 0
+  local out, seen, size, keyed = {}, {}, 0, 0
   local CAP = M.SAVE_CAP
   local function add(s)
     size = size + #s
@@ -485,21 +487,19 @@ function M.serialize(v)
       if seen[x] then error('a table inside itself', 0) end
       if depth > 16 then error('more than 16 tables deep', 0) end
       seen[x] = true
-      local keys, nk = {}, 0
+      local nums, strs, nn, ns = {}, {}, 0, 0
       for k in pairs(x) do
         local kt = type(k)
-        if kt ~= 'string' and kt ~= 'number' then error('a ' .. kt .. ' key', 0) end
-        nk = nk + 1
-        if nk > CAP / 9 then error('more than 256 KB', 0) end
-        keys[nk] = k
+        if kt == 'number' then nn = nn + 1; nums[nn] = k; keyed = keyed + 9
+        elseif kt == 'string' then ns = ns + 1; strs[ns] = k; keyed = keyed + 8 + #k
+        else error('a ' .. kt .. ' key', 0) end
+        if keyed > CAP then error('more than 256 KB', 0) end
       end
-      sort(keys, function(a, b)
-        local ta, tb = type(a), type(b)
-        if ta ~= tb then return ta == 'number' end
-        return a < b
-      end)
+      sort(nums)
+      sort(strs)
       add('{\n')
-      for _, k in ipairs(keys) do
+      for i = 1, nn + ns do
+        local k = i <= nn and nums[i] or strs[i - nn]
         add(indent .. '  ')
         if type(k) == 'string' and not RESERVED[k] and k:match('^[%a_][%w_]*$') then add(k)
         else add('['); put(k, depth + 1, indent); add(']') end
@@ -544,7 +544,7 @@ function M.old_data_name(owner, name)
   return 'chef_data_' .. M.flat_owner(owner) .. '_' .. name .. '.lua'
 end
 -- chef.capture (util.capture): the render target I save and the file kind are the engine's usual ones (back_buffer,
--- a .dds), both unconfirmed on HD2 7.2 until my engine probe tries them; a mod's newest keep pictures are kept, and it
+-- a .dds), both unconfirmed in game; a mod's newest keep pictures are kept, and it
 -- gets one every `every` seconds at most.
 -- The engine's DDS writer is said to label the format wrong in the DX10 header (dxgiFormat, byte 128): an SDR back
 -- buffer's B8G8R8A8 bytes as 28 (R8G8B8A8, red and blue swapped in a viewer) and an HDR one's R10G10B10A2 bytes as 0
@@ -1049,6 +1049,8 @@ function M.install(ctx, L)
   -- Without os.rename, or when it fails, the .tmp's text is written in place instead, so path ends up whole, and the
   -- .tmp goes: a whole settings .tmp is read ahead of its file (a save that couldn't be put in place), so one may only
   -- be left when the file is the older copy.
+  -- os.rename's why starts with the file's whole path: I take the folder out (chef.save_table hands the why to the mod,
+  -- which may log it, and the folder has the player's user name in it).
   function util.replace(tmp, path)
     local o = L.os
     local why = 'no os.rename'
@@ -1057,6 +1059,9 @@ function M.install(ctx, L)
       local okr, renamed, rerr = pcall(o.rename, tmp, path)
       if okr and renamed then return true end
       why = 'rename failed: ' .. tostring(okr and rerr or renamed)
+      local dir = tmp:match('^.*[\\/]')
+      local at = dir and why:find(dir, 1, true)
+      while at do why = why:sub(1, at - 1) .. why:sub(at + #dir); at = why:find(dir, at, true) end
     end
     local f = ctx.open(tmp, 'rb')
     if not f then return false, why end
@@ -1944,13 +1949,15 @@ function M.install(ctx, L)
     local function stale(name, u)
       if u ~= nil and world.stable and util.gone(u) then refuse(name, GONE) end
     end
-    -- PERF: chef.call is hot (hundreds a frame for a HUD mod). Each name's record (class_of: its class, worked out once)
+    -- chef.call is hot (hundreds a frame for a HUD mod). Each name's record (class_of: its class, worked out once)
     -- is read straight here, and the common Unit ask, a unit already seen in this engine world and of a kind known to
     -- be fine, is passed without a call to refused(); the instance compare stands in for roll()'s, so a unit from an
     -- engine world before this one never takes the shortcut. Any other Unit call on a unit not known gone is passed the
     -- same way, and stamped the first time (one table write, once a world). Anything else goes through refused() as
     -- before, the same answers. Then the engine call itself as the loader's chef.call makes it (guarded under the mod's
     -- crash key, the engine function looked up by its name each call), without going through that one too.
+    -- (a copy that stopped still may call: its stop calls run once it's off, and they're how it puts the game back as it
+    -- found it. Its own engine tables reach the same calls anyway, so refusing them here would only break that.)
     function chef.call(name, ...)
       local c = class_of[name]
       if c == nil then
@@ -2088,7 +2095,10 @@ function M.install(ctx, L)
     end
     -- (a position goes to the engine only as finite numbers, as chef.ray_box has it: a NaN or an infinity where a unit
     -- or an effect should go is refused here, and nothing is asked of the engine; a missing one is 0)
+    -- (a copy that stopped spawns no unit or effect: what it made went as it stopped, and a new one would stay until the
+    -- world changes)
     function chef.spawn(res, x, y, z)
+      if a.on == false and not a.paused then return nil, 'the mod is off' end
       if not world.stable then return nil, 'no world yet' end
       x, y, z = x or 0, y or 0, z or 0
       if not (finite(x) and finite(y) and finite(z)) then return nil, 'x, y, z: finite numbers' end
@@ -2140,6 +2150,7 @@ function M.install(ctx, L)
       return true
     end
     function chef.particles(res, x, y, z)
+      if a.on == false and not a.paused then return nil, 'the mod is off' end
       if not world.stable then return nil, 'no world yet' end
       x, y, z = x or 0, y or 0, z or 0
       if not (finite(x) and finite(y) and finite(z)) then return nil, 'x, y, z: finite numbers' end
@@ -2339,16 +2350,17 @@ function M.install(ctx, L)
       return (text:gsub('\r\n', '\n'))
     end
     -- the file written whole to .tmp and put in place (straight in place without os); false and why when any part
-    -- of it failed, the old file kept
+    -- of it failed, the old file kept. The why names the file alone, never its folder: a mod may log it, and the
+    -- folder has the player's user name in it.
     local function write_file(path, text)
       local tmp = L.os and path .. '.tmp' or path
       local f = ctx.open(tmp, 'w')
-      if not f then return false, 'could not write ' .. tmp end
+      if not f then return false, 'could not write ' .. tmp:match('[^\\/]*$') end
       local okw = io_ok(pcall(f.write, f, text))
       local okc = io_ok(pcall(f.close, f))
       if not (okw and okc) then
         if L.os and tmp ~= path then pcall(L.os.remove, tmp) end
-        return false, 'could not write ' .. tmp
+        return false, 'could not write ' .. tmp:match('[^\\/]*$')
       end
       if tmp == path then return true end
       return util.replace(tmp, path)
@@ -2369,7 +2381,10 @@ function M.install(ctx, L)
       end
       return true
     end
+    -- (a copy that stopped saves nothing, as services.lua's chef.save has it: it would write over what its restarted copy
+    -- saved. A paused one still does: its shutdown may save)
     function chef.save_table(name, t)
+      if a.on == false and not a.paused then return false, 'the mod is off' end
       local path = data_file(name)
       if not path then return false, 'names are letters, digits, _ - (48 at most)' end
       if type(t) ~= 'table' then return false, 'only a table' end
@@ -2921,7 +2936,7 @@ function M.install(ctx, L)
     end
     return out
   end
-  -- PERF: the facts my options menu's status lines tell (state and why, version, errors, the start's cost), by name, as
+  -- The facts my options menu's status lines tell (state and why, version, errors, the start's cost), by name, as
   -- util.mod_list has them (a later entry of a name over an earlier one), each mod's in a table of its own from pool,
   -- filled again at every call: taken once a second while the menu is open, they make no garbage (the full list is a
   -- table of 17 fields a mod). by is emptied first; returned. A mod's version is its record's (a.version, read when it

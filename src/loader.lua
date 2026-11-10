@@ -56,7 +56,7 @@ local loader_ok, loader_err = pcall(function()
 local LOADER = 'Chef Shared Loader'      --@@LOADER@@
 local FILES = 'chef_loader'              --@@FILES@@
 local ALLOW = '^mods/[%w_%-]+/[%w_%-/]*[%w_%-]$' --@@ALLOW@@ any author's mods/<author>/<name>[/...] (mine first)
-local VERSION = '1.5.3'
+local VERSION = '1.5.4'
 local TEST = nil --@@TEST@@               a test build's number (tools/build.py --test N); release: nil
 local STABLE_FOR = 3                     -- seconds a main world must last before addons may draw in it
 local MISSION_UNITS = 5000               -- without a level count: a main world bigger than this is a mission
@@ -129,10 +129,13 @@ local M = { version = '0.1.0' }
 ---------------------------------------------------------------------------------------------------
 
 local TWO32, TWO31 = 4294967296, 2147483648
--- Adding and subtracting 2^52 + 2^51 rounds to the nearest integer with ties to even. That's the
--- same trick LuaJIT uses inside bit.tobit, so 2.5 -> 2 and 3.5 -> 4 match it exactly.
--- It holds for |x| < 2^51; nothing a mod passes to bit should get anywhere near that.
-local ROUND = 6755399441055744
+-- LuaJIT's bit.tobit adds 2^52 + 2^51 and keeps the low 32 bits of the double's mantissa. For |x| < 2^51 the sum
+-- lands in 2^52 .. 2^53, where a double's step is 1: the add rounds to the nearest integer with ties to even (2.5 -> 2,
+-- 3.5 -> 4), and those low bits are x mod 2^32, which taking the sum back off and a % give me. Outside that the step
+-- isn't 1 and the low bits are the mantissa's, not x's: halving or doubling the sum back into 2^52 .. 2^53 (exact, it
+-- only moves the exponent) gives the whole 53-bit mantissa, and its low 32 bits are LuaJIT's answer. That's what an
+-- FNV hash written the LuaJIT way, bit.tobit(h * 16777619), needs: its product passes 2^53.
+local ROUND, TWO52, TWO53 = 6755399441055744, 4503599627370496, 9007199254740992
 
 -- I work in unsigned 0 .. 2^32-1 internally and only convert to signed on the way out.
 -- A missing value (nil, the usual mistake) is a bad argument at the mod's own line: level 3 is the caller of the bit
@@ -140,9 +143,13 @@ local ROUND = 6755399441055744
 -- more on the cheap calls, and anything else that isn't a number is rare enough to raise the arithmetic error below.
 local function tou(x)
   if x == nil then error('bad argument to bit (number expected, got nil)', 3) end
-  x = ((x + ROUND) - ROUND) % TWO32
-  if x ~= x then return 0 end -- NaN and +-inf come out as 0, like LuaJIT
-  return x
+  local y = x + ROUND
+  if y >= TWO52 and y < TWO53 then return (y - ROUND) % TWO32 end
+  if y - y ~= 0 then return 0 end -- NaN and +-inf come out as 0, like LuaJIT
+  if y < 0 then y = -y end -- (a negative sum's mantissa is its size's)
+  while y >= TWO53 do y = y / 2 end
+  while y < TWO52 and y > 0 do y = y * 2 end
+  return y % TWO32
 end
 
 local function tos(u)
@@ -219,7 +226,7 @@ local function fold(op2)
     r = op2(r, tou(y))
     local n = select('#', ...)
     if n > 0 then
-      -- PERF: the extra operands through select, not { ... } (a table per call is garbage on every call)
+      -- the extra operands through select, not { ... } (a table per call is garbage on every call)
       for i = 1, n do r = op2(r, tou((select(i, ...)))) end
     end
     return tos(r)
@@ -515,7 +522,8 @@ function M.run(G, opts)
   r['loaded.jit'] = (loaded and loaded.jit ~= nil) and 'yes' or 'no'
   r['loaded.bit'] = (loaded and loaded.bit ~= nil) and 'yes' or 'no'
   -- An ffi written in Lua is another loader's stand-in (it can't reach memory), not the real one. string.dump takes
-  -- only a Lua function (debug, the other way to tell, is only there on the game's non-release builds).
+  -- only a Lua function; without it, debug.getinfo tells the same (the live game has debug: my hang watchdog runs on
+  -- its sethook).
   local f, dbg = rawget(G, 'ffi') or (loaded and loaded.ffi), rawget(G, 'debug')
   local str = rawget(G, 'string')
   local dump = type(str) == 'table' and rawget(str, 'dump') or nil
@@ -1097,6 +1105,7 @@ function M.install(ctx)
     return true
   end
   local shared = {}
+  svc.share_said = { n = 0 }                -- (chef.share's lines said: name|old owner|new owner -> true; n of them)
   local subs = {}                           -- event -> { { owner, fn, on, errors }, ... }
   -- Ended subscriptions leave the lists right away, except while an emit is walking them: then at the end of it.
   local emitting, stale = 0, {}
@@ -1640,10 +1649,20 @@ function M.install(ctx)
     end
     function chef.load(key, default) return get(owner, key, default) end
     -- shared values and events
+    -- (I log another mod's name taken over once per name and pair of mods, svc.share_said: two mods writing one name
+    -- every frame would fill the log to its cap, and my own lines after it would be lost. 64 such lines a launch at
+    -- most, the last one saying so)
     function chef.share(name, value)
       if type(name) ~= 'string' or a.on == false then return false end
       local was = shared[name]
-      if was and was.owner ~= owner then log(fmt('[%s] replaced shared "%s" (it was %s\'s)', owner, name, was.owner)) end
+      if was and was.owner ~= owner then
+        local said, k = svc.share_said, name .. '|' .. was.owner .. '|' .. owner
+        if not said[k] and said.n < 64 then
+          said[k], said.n = true, said.n + 1
+          log(fmt('[%s] replaced shared "%s" (it was %s\'s)%s', owner, name, was.owner,
+            said.n == 64 and '; no more of these are logged this launch' or ''))
+        end
+      end
       shared[name] = { owner = owner, value = value }
       return true
     end
@@ -1689,8 +1708,11 @@ function M.install(ctx)
       return other.module
     end
     -- the options menu: a group under the mod's title (chef.title, or its name)
-    -- (a title set after the first option renames the group it made)
+    -- (a title set after the first option renames the group it made. A copy that stopped renames nothing: the entry is
+    -- its next copy's once the mod restarts, and a held function of the old one would rename that. A paused one still
+    -- does: it's the copy that carries on)
     function chef.title(t)
+      if a.on == false and not a.paused then return end
       if type(t) ~= 'string' then return end
       title = t
       local g = group(owner, t)
@@ -1801,7 +1823,10 @@ function M.install(ctx)
     -- once (mods may read their .log .txt .json .csv .dat .ini .marker .fatal files there); it's %LOCALAPPDATA% whenever
     -- that isn't the loader's folder now, nil while the loader still keeps its files there (or can't find it)
     chef.previous_directory = ctx.OLD_DIR and ctx.OLD_DIR:gsub('\\$', '') or nil
+    -- (a copy that stopped opens no log: a held function of it can still run, and the file would stay held for a mod
+    -- that's gone. A paused one still does)
     function chef.own_log(name)
+      if a.on == false and not a.paused then return false, 'the mod is off' end
       if type(name) ~= 'string' or not name:match('^[%w_%-]+$') or #name > 48 or name:lower():find('^chef_loader') then
         return false, 'log names are letters, digits, _ - (48 at most), and not chef_loader'
       end
@@ -2029,13 +2054,18 @@ function M.install(ctx)
     settle(best.mod)
     reset_tail(best.mod)
   end
-  -- A mod another loader runs (the loader's starter.left_rows, once at start-up): an entry in my list with one row and
+  -- A mod another loader runs (the loader's starter.left_rows, at start-up): an entry in my list with one row and
   -- nothing to change, no switch, no reset, no status. The row is its label alone (r.ro), so a language's text and a long
   -- loader's name get the row's whole width at any size; a search finds it as any row, and the keys only move and go
   -- back. Drawn as a button is, with no value: a frame pays for nothing else.
+  -- (left_rows runs once more after the boots' init when a boot stub I left mods to ran: a mod that has its row keeps
+  -- that row, with what's known now)
   function svc.mod_left(name, label, hint)
     local r = add_row('loader', name, svc.short_title(name), '#left', { type = 'button', label = label, hint = hint })
-    if r then r.ro = true end
+    if r then
+      r.ro = true
+      if r.spec.label ~= label or r.spec.hint ~= hint then r.spec.label, r.spec.hint = label, hint; ver.layout = ver.layout + 1 end
+    end
   end
   -- a mod's name as its entry in the list shows it: its title (chef.title), else its short name with spaces
   function svc.mod_title(name)
@@ -2587,9 +2617,10 @@ function M.install(ctx)
     glyph_cache[key] = out
     return out
   end
-  -- draws one at x, y (its bottom left), 9 c pixels square, its colors from col (the look's: the compact one scales
-  -- their alpha by its opacity; ctx.color when none); returns its width. Its four colors are made once in a frame the
-  -- menu draws, for the look drawing (nav.gcol, emptied in menu_frame just before it draws), not once a glyph.
+  -- draws one at x, y (its bottom left), 9 c pixels square, its colors from col (ctx.color in both looks, and when
+  -- none: the compact look's opacity fades only its backgrounds, so a glyph stays solid); returns its width. Its four
+  -- colors are made once in a frame the menu draws, for the look drawing (nav.gcol, emptied in menu_frame just before
+  -- it draws), not once a glyph.
   nav.gcol = { col = nil }
   function nav.glyph(what, x, y, c, layer, col)
     local g = GLYPH_OF[what]
@@ -3227,9 +3258,10 @@ function M.install(ctx)
   -- error stay in view the longest; then why goes, then the state word, never cut. The pieces as drawn, their places
   -- and their whole width (r.sp_w) are worked out only when the line was made again (nav.status: at most once a second)
   -- or its room, size or font changed, and kept on the switch row
-  -- (r.sp_*): a frame only draws them. col: the look's color function (the compact look's takes its opacity); faint:
-  -- the preview's (the colors fainter, as its text is). ec: the compact look's yellow bar, where colored words don't
-  -- read: the state word in c (the bar's dim ink) as the rest, a new error in ec (a dark red), an old one in c.
+  -- (r.sp_*): a frame only draws them. col: the look's color function, ctx.color in both looks (the compact look's
+  -- opacity fades only its backgrounds, so the words stay solid); faint: the preview's (the colors fainter, as its text
+  -- is). ec: the compact look's yellow bar, where colored words don't read: the state word in c (the bar's dim ink) as
+  -- the rest, a new error in ec (a dark red), an old one in c.
   -- Returns where it starts (xe: nothing drawn), for the bar's state dot before it.
   function nav.status_draw(r, xe, ty, room, px, P, c, col, faint, layer, ec)
     nav.status(r)
@@ -3490,8 +3522,11 @@ function M.install(ctx)
       end
       return false
     end
-    for ch in typed:gmatch('[%w ]') do
-      if #menu.search < 20 then menu.search = menu.search .. ch:lower(); menu.sel, menu.top = 2, 1 end
+    -- (only with something typed: gmatch makes a closure, and most frames of the typing bring no letter)
+    if typed ~= '' then
+      for ch in typed:gmatch('[%w ]') do
+        if #menu.search < 20 then menu.search = menu.search .. ch:lower(); menu.sel, menu.top = 2, 1 end
+      end
     end
     local stop, off = pressed('enter') or pressed('escape'), 0
     for i = 1, raw and #raw or 0 do
@@ -3526,6 +3561,30 @@ function M.install(ctx)
     local s = P((word and ((ctx.tr or text_of)(word) .. ' ') or '') .. '/' .. menu.search .. (menu.typing and '_' or ''))
     if ctx.tr_keep then ctx.tr_keep(s) end
     return s
+  end
+  -- The compact header's search line (s) cut to its room from the front: its end is where the letters go in and where
+  -- Backspace takes them off, so that's what stays in view, '...' where its start was (after the '/' that marks the
+  -- search). One that fits is drawn whole; one with no room for '/...' and a letter is cut as any text is (fit). Kept on
+  -- nav (nav.sf_*) by the line, its room and nav.fk: the header draws every frame, and a cut measures a few texts.
+  function nav.search_fit(s, px, room, fit)
+    if nav.sf_s == s and nav.sf_r == room and nav.sf_k == nav.fk then return nav.sf_o end
+    local tw, keep, o = ctx.text_width, ctx.tr_keep, s
+    if tw(s, px) > room then
+      local slash = s:sub(1, 1) == '/'
+      local pre = slash and '/...' or '...'
+      -- (the first letter kept: the least one whose rest fits after pre; #s + 1 keeps none)
+      local lo, hi = slash and 2 or 1, #s + 1
+      while lo < hi do
+        local mid = floor((lo + hi) / 2)
+        local t = pre .. s:sub(mid)
+        if keep then keep(t) end
+        if tw(t, px) <= room then hi = mid else lo = mid + 1 end
+      end
+      o = lo <= #s and pre .. (s:sub(lo):gsub('^%s+', '')) or fit(s, px, room)
+      if keep then keep(o) end
+    end
+    nav.sf_s, nav.sf_r, nav.sf_k, nav.sf_o = s, room, nav.fk, o
+    return o
   end
   -- a mod opened (from the list's line `back`): the cursor on its first row, past any heading
   local function open_group(back, g)
@@ -3937,8 +3996,8 @@ function M.install(ctx)
     ctx.rect(x0, y0 - ph, b, ph, fr, top + 3); ctx.rect(x0 + pw - b, y0 - ph, b, ph, fr, top + 3)
     ctx.rect(x0, y0 - hb, pw, hb, yellow, top + 1)
     local head = menu.group and text_of(menu.group.title) or 'MOD OPTIONS'
-    local right = fit((menu.typing or menu.search ~= '') and nav.search_line(P)
-      or P(menu_key.value ~= 'off' and menu_key.value or ''), px, floor(inner * 0.45))
+    local right = (menu.typing or menu.search ~= '') and nav.search_fit(nav.search_line(P), px, floor(inner * 0.45), fit)
+      or fit(P(menu_key.value ~= 'off' and menu_key.value or ''), px, floor(inner * 0.45))
     local rw = right ~= '' and tw(right, px) or 0
     local hw = inner - rw - (rw > 0 and 4 * px or 0)
     local hr = hw                              -- (the title's room: a mod's status gets its room first)
@@ -6494,10 +6553,12 @@ end
 M.SAVE_CAP = 256 * 1024
 -- Bounded by what it writes, whatever it's given: tables shared at every level are written once per path, so seen (which
 -- only stops a table inside itself) doesn't hold the time down. Every piece of text is counted and past the cap it stops,
--- a long string before %q doubles it, a table with more keys than can fit before it's sorted (a key is 9 bytes at
--- least: 'k = 1,' and its line).
+-- a long string before %q doubles it, and keys before they're sorted: counted across the whole call, each at the least
+-- it writes (a string key its own bytes and 8 more, 'k = 1,' and its line; a number key 9), so a table that fits always
+-- passes and no pile of keys gets sorted past what the cap holds. Sorted with Lua's own compare, numbers before strings:
+-- no Lua runs per comparison.
 function M.serialize(v)
-  local out, seen, size = {}, {}, 0
+  local out, seen, size, keyed = {}, {}, 0, 0
   local CAP = M.SAVE_CAP
   local function add(s)
     size = size + #s
@@ -6518,21 +6579,19 @@ function M.serialize(v)
       if seen[x] then error('a table inside itself', 0) end
       if depth > 16 then error('more than 16 tables deep', 0) end
       seen[x] = true
-      local keys, nk = {}, 0
+      local nums, strs, nn, ns = {}, {}, 0, 0
       for k in pairs(x) do
         local kt = type(k)
-        if kt ~= 'string' and kt ~= 'number' then error('a ' .. kt .. ' key', 0) end
-        nk = nk + 1
-        if nk > CAP / 9 then error('more than 256 KB', 0) end
-        keys[nk] = k
+        if kt == 'number' then nn = nn + 1; nums[nn] = k; keyed = keyed + 9
+        elseif kt == 'string' then ns = ns + 1; strs[ns] = k; keyed = keyed + 8 + #k
+        else error('a ' .. kt .. ' key', 0) end
+        if keyed > CAP then error('more than 256 KB', 0) end
       end
-      sort(keys, function(a, b)
-        local ta, tb = type(a), type(b)
-        if ta ~= tb then return ta == 'number' end
-        return a < b
-      end)
+      sort(nums)
+      sort(strs)
       add('{\n')
-      for _, k in ipairs(keys) do
+      for i = 1, nn + ns do
+        local k = i <= nn and nums[i] or strs[i - nn]
         add(indent .. '  ')
         if type(k) == 'string' and not RESERVED[k] and k:match('^[%a_][%w_]*$') then add(k)
         else add('['); put(k, depth + 1, indent); add(']') end
@@ -6577,7 +6636,7 @@ function M.old_data_name(owner, name)
   return 'chef_data_' .. M.flat_owner(owner) .. '_' .. name .. '.lua'
 end
 -- chef.capture (util.capture): the render target I save and the file kind are the engine's usual ones (back_buffer,
--- a .dds), both unconfirmed on HD2 7.2 until my engine probe tries them; a mod's newest keep pictures are kept, and it
+-- a .dds), both unconfirmed in game; a mod's newest keep pictures are kept, and it
 -- gets one every `every` seconds at most.
 -- The engine's DDS writer is said to label the format wrong in the DX10 header (dxgiFormat, byte 128): an SDR back
 -- buffer's B8G8R8A8 bytes as 28 (R8G8B8A8, red and blue swapped in a viewer) and an HDR one's R10G10B10A2 bytes as 0
@@ -7082,6 +7141,8 @@ function M.install(ctx, L)
   -- Without os.rename, or when it fails, the .tmp's text is written in place instead, so path ends up whole, and the
   -- .tmp goes: a whole settings .tmp is read ahead of its file (a save that couldn't be put in place), so one may only
   -- be left when the file is the older copy.
+  -- os.rename's why starts with the file's whole path: I take the folder out (chef.save_table hands the why to the mod,
+  -- which may log it, and the folder has the player's user name in it).
   function util.replace(tmp, path)
     local o = L.os
     local why = 'no os.rename'
@@ -7090,6 +7151,9 @@ function M.install(ctx, L)
       local okr, renamed, rerr = pcall(o.rename, tmp, path)
       if okr and renamed then return true end
       why = 'rename failed: ' .. tostring(okr and rerr or renamed)
+      local dir = tmp:match('^.*[\\/]')
+      local at = dir and why:find(dir, 1, true)
+      while at do why = why:sub(1, at - 1) .. why:sub(at + #dir); at = why:find(dir, at, true) end
     end
     local f = ctx.open(tmp, 'rb')
     if not f then return false, why end
@@ -7977,13 +8041,15 @@ function M.install(ctx, L)
     local function stale(name, u)
       if u ~= nil and world.stable and util.gone(u) then refuse(name, GONE) end
     end
-    -- PERF: chef.call is hot (hundreds a frame for a HUD mod). Each name's record (class_of: its class, worked out once)
+    -- chef.call is hot (hundreds a frame for a HUD mod). Each name's record (class_of: its class, worked out once)
     -- is read straight here, and the common Unit ask, a unit already seen in this engine world and of a kind known to
     -- be fine, is passed without a call to refused(); the instance compare stands in for roll()'s, so a unit from an
     -- engine world before this one never takes the shortcut. Any other Unit call on a unit not known gone is passed the
     -- same way, and stamped the first time (one table write, once a world). Anything else goes through refused() as
     -- before, the same answers. Then the engine call itself as the loader's chef.call makes it (guarded under the mod's
     -- crash key, the engine function looked up by its name each call), without going through that one too.
+    -- (a copy that stopped still may call: its stop calls run once it's off, and they're how it puts the game back as it
+    -- found it. Its own engine tables reach the same calls anyway, so refusing them here would only break that.)
     function chef.call(name, ...)
       local c = class_of[name]
       if c == nil then
@@ -8121,7 +8187,10 @@ function M.install(ctx, L)
     end
     -- (a position goes to the engine only as finite numbers, as chef.ray_box has it: a NaN or an infinity where a unit
     -- or an effect should go is refused here, and nothing is asked of the engine; a missing one is 0)
+    -- (a copy that stopped spawns no unit or effect: what it made went as it stopped, and a new one would stay until the
+    -- world changes)
     function chef.spawn(res, x, y, z)
+      if a.on == false and not a.paused then return nil, 'the mod is off' end
       if not world.stable then return nil, 'no world yet' end
       x, y, z = x or 0, y or 0, z or 0
       if not (finite(x) and finite(y) and finite(z)) then return nil, 'x, y, z: finite numbers' end
@@ -8173,6 +8242,7 @@ function M.install(ctx, L)
       return true
     end
     function chef.particles(res, x, y, z)
+      if a.on == false and not a.paused then return nil, 'the mod is off' end
       if not world.stable then return nil, 'no world yet' end
       x, y, z = x or 0, y or 0, z or 0
       if not (finite(x) and finite(y) and finite(z)) then return nil, 'x, y, z: finite numbers' end
@@ -8372,16 +8442,17 @@ function M.install(ctx, L)
       return (text:gsub('\r\n', '\n'))
     end
     -- the file written whole to .tmp and put in place (straight in place without os); false and why when any part
-    -- of it failed, the old file kept
+    -- of it failed, the old file kept. The why names the file alone, never its folder: a mod may log it, and the
+    -- folder has the player's user name in it.
     local function write_file(path, text)
       local tmp = L.os and path .. '.tmp' or path
       local f = ctx.open(tmp, 'w')
-      if not f then return false, 'could not write ' .. tmp end
+      if not f then return false, 'could not write ' .. tmp:match('[^\\/]*$') end
       local okw = io_ok(pcall(f.write, f, text))
       local okc = io_ok(pcall(f.close, f))
       if not (okw and okc) then
         if L.os and tmp ~= path then pcall(L.os.remove, tmp) end
-        return false, 'could not write ' .. tmp
+        return false, 'could not write ' .. tmp:match('[^\\/]*$')
       end
       if tmp == path then return true end
       return util.replace(tmp, path)
@@ -8402,7 +8473,10 @@ function M.install(ctx, L)
       end
       return true
     end
+    -- (a copy that stopped saves nothing, as services.lua's chef.save has it: it would write over what its restarted copy
+    -- saved. A paused one still does: its shutdown may save)
     function chef.save_table(name, t)
+      if a.on == false and not a.paused then return false, 'the mod is off' end
       local path = data_file(name)
       if not path then return false, 'names are letters, digits, _ - (48 at most)' end
       if type(t) ~= 'table' then return false, 'only a table' end
@@ -8954,7 +9028,7 @@ function M.install(ctx, L)
     end
     return out
   end
-  -- PERF: the facts my options menu's status lines tell (state and why, version, errors, the start's cost), by name, as
+  -- The facts my options menu's status lines tell (state and why, version, errors, the start's cost), by name, as
   -- util.mod_list has them (a later entry of a name over an earlier one), each mod's in a table of its own from pool,
   -- filled again at every call: taken once a second while the menu is open, they make no garbage (the full list is a
   -- table of 17 fields a mod). by is emptied first; returned. A mod's version is its record's (a.version, read when it
@@ -9062,10 +9136,10 @@ services.sandbox = (function()
 -- me. Those run unrestricted (see loader.lua, "other mods' boot scripts").
 -- Plain Lua 5.1 (no goto, no bit ops), like the rest of the loader.
 
-local M = { version = '1.5.3' }
+local M = { version = '1.5.4' }
 
 local type, pairs, ipairs, error, tostring, select, rawget, pcall = type, pairs, ipairs, error, tostring, select, rawget, pcall
-local rawset = rawset
+local rawset, tonumber = rawset, tonumber
 local collectgarbage = collectgarbage
 local setmetatable, getmetatable = setmetatable, getmetatable
 local s_find, s_match, s_gsub, s_sub, s_lower, s_byte, s_gmatch, s_rep = string.find, string.match, string.gsub,
@@ -9182,8 +9256,8 @@ function M.engine_off(k)
 end
 -- Application keeps everything but what leaves the game: files the engine writes (a render target saved as a picture,
 -- a mesh exported, its own log restarted), the player's settings changed, applied or saved (user_settings.config), a
--- browser opened, and the performance HUD's command line. The names are the 7.2 game's (my engine probe 0.2.0 listed
--- all 70); the pattern (M.writes) catches one a game update adds that saves, writes, dumps, exports or captures. A deny
+-- browser opened, and the performance HUD's command line. The names are the game's (my engine probe listed all 70);
+-- the pattern (M.writes) catches one a game update adds that saves, writes, dumps, exports or captures. A deny
 -- list, not an allow list like Network's: Application is mostly reads and in-memory calls mods use (worlds,
 -- resolution, can_get, main_world, user_setting ...), and a read a game update renames mustn't vanish from mods.
 -- (chef.capture, utilities.lua, is how a mod with the grant saves a picture: the loader picks the file.)
@@ -9315,6 +9389,31 @@ function M.install(ctx)
     local ok, info = pcall(dbg.getinfo, M.install, 'S')
     if ok and type(info) == 'table' and type(info.source) == 'string' then sb.chunk = info.source end
   end
+  -- An argument error for a function of mine that stands in for one of Lua's C functions, worded as Lua's own check
+  -- words it: at the mod's line, by the name the mod called the function by, and for a call with a colon the object
+  -- isn't counted (a bad one is "calling 'x' on bad self (...)"). narg: the argument's place, the object included.
+  -- own, colon: the function's own name and whether it's a method, for a call that leaves me nothing to read: a tail
+  -- call ('return os.date(f)'), where Lua's C function would still see the name. A call with no name at all (through
+  -- pcall, say) is '?', as it is for Lua.
+  local d_getinfo = type(dbg) == 'table' and type(dbg.getinfo) == 'function' and dbg.getinfo
+  local function bad_arg(narg, what, own, colon)
+    local name, method = own, colon
+    -- (level 3: the pcall, then me, then the function that called me; level 4 is what called that)
+    local ok, ar = pcall(d_getinfo, 3, 'n')
+    if ok and type(ar) == 'table' then
+      if ar.name then
+        name, method = ar.name, ar.namewhat == 'method'
+      else
+        local ok2, up = pcall(d_getinfo, 4, 'S')
+        if not (ok2 and type(up) == 'table' and up.what == 'tail') then name, method = '?', false end
+      end
+    end
+    if method then
+      narg = narg - 1
+      if narg == 0 then error('calling \'' .. name .. '\' on bad self (' .. what .. ')', 3) end
+    end
+    error('bad argument #' .. narg .. ' to \'' .. name .. '\' (' .. what .. ')', 3)
+  end
   -- A load reader's pieces, drained in code of its own: the watchdog leaves code under my chunk name running, and a
   -- reader from C (os.date, say) has no Lua frame for it to stop, so an endless one would spin in my code past it.
   -- -> the pieces, or nil when one isn't a string. (type comes in as an argument: this chunk has no globals of mine.)
@@ -9347,11 +9446,73 @@ function M.install(ctx)
     for k, v in pairs(rawget(mt, '__index')) do
       if type(k) ~= 'string' or s_sub(k, 1, 2) ~= '__' then methods[k] = v end
     end
+    -- (the game's C runtime ends the game on the spot, past any pcall, my watchdog and my crash guard, on a buffer size
+    -- it won't take: 'full' and 'line' need 2 to 2^31 - 1 bytes. Lua hands it whatever it's given.)
+    local real_setvbuf = methods.setvbuf
+    if type(real_setvbuf) == 'function' then
+      -- (the errors Lua's own checks would raise are raised here first, in the order it checks and in its words, so they
+      -- name the mod's line and the call it made, not mine: the handle, then the mode, read as C reads it, up to its
+      -- first zero byte, then the size, whose whole part is what C takes)
+      methods.setvbuf = function(...)
+        local fh, mode, size = ...
+        local kind = io_type(fh)
+        if kind == nil then bad_arg(1, 'FILE* expected, got ' .. (select('#', ...) == 0 and 'no value' or type(fh)), 'setvbuf', true) end
+        if kind == 'closed file' then error('attempt to use a closed file', 2) end
+        local mty = type(mode)
+        if mty ~= 'string' and mty ~= 'number' then
+          bad_arg(2, 'string expected, got ' .. (select('#', ...) < 2 and 'no value' or mty), 'setvbuf', true)
+        end
+        local m = s_match(tostring(mode), '^%Z*')
+        if m ~= 'no' and m ~= 'full' and m ~= 'line' then bad_arg(2, 'invalid option \'' .. m .. '\'', 'setvbuf', true) end
+        if size ~= nil and tonumber(size) == nil then bad_arg(3, 'number expected, got ' .. type(size), 'setvbuf', true) end
+        if m ~= 'no' and size ~= nil then
+          local n = tonumber(size)
+          if not (n >= 2 and n < 2147483648) then
+            bad_arg(3, 'the game\'s C runtime takes a buffer size from 2 to 2147483647', 'setvbuf', true)
+          end
+        end
+        return real_setvbuf(fh, mode, size)
+      end
+    end
     mt.__index = setmetatable({}, { __index = methods, __metatable = 'locked',
       __newindex = function() error('the file methods are off limits to Chef Shared Loader mods', 2) end })
     files_locked = true
   end
   if type(io_) == 'table' then pcall(lock_files, rawget(io_, 'stdout') or rawget(io_, 'stderr')) end
+  -- os.date and os.getenv as mods get them. Lua 5.1 hands both straight to the game's C runtime, which checks them and,
+  -- on a value it won't take, ends the game on the spot (no error any pcall, my watchdog or my crash guard could catch):
+  -- an os.date conversion its strftime doesn't have (%-d, %s, %l, a lone %E or %O or %#: Lua hands it two characters at a
+  -- time), a time before 1970 (a negative one, NaN, one too big for the runtime's own number), or an os.getenv name of
+  -- 32767 bytes or more. So a conversion has to be one of C89's or C99's (a Microsoft runtime from VS2015 on has them
+  -- all, and mods handed them to it before I checked anything, so they stay as they were), else it's an error at the
+  -- mod's line; a time outside 0 to the year 3000 gives nil, as the real os.date does for a
+  -- date it can't make; and so does a name that long for os.getenv. The errors Lua's own checks would raise are raised
+  -- here first, in its order and its words, so they name the mod's line and the function it called, not mine. C reads
+  -- a format or a name up to its first zero byte and a time by its whole part, and so do I: anything it takes, I take.
+  local real_date, real_getenv = type(os_) == 'table' and os_.date, type(os_) == 'table' and os_.getenv
+  local function safe_date(f, t)
+    local ft = type(f)
+    if ft ~= 'string' and ft ~= 'number' and f ~= nil then bad_arg(1, 'string expected, got ' .. ft, 'date') end
+    if t ~= nil then
+      local n = tonumber(t)
+      if n == nil then bad_arg(2, 'number expected, got ' .. type(t), 'date') end
+      if not (n > -1 and n < 32535216000) then return nil end
+    end
+    -- (%% pairs out first, as the C loop takes them, then every % left must lead a conversion the runtime has)
+    if ft == 'string' and s_find((s_gsub(s_match(f, '^%Z*'), '%%%%', '')), '%%[^aAbBcCdDeFgGhHIjmMnprRStTuUVwWxXyYzZ]') then
+      bad_arg(1, 'a conversion the game\'s C runtime doesn\'t have', 'date')
+    end
+    return real_date(f, t)
+  end
+  local function safe_getenv(...)
+    local name = ...
+    local nt = type(name)
+    if nt ~= 'string' and nt ~= 'number' then
+      bad_arg(1, 'string expected, got ' .. (select('#', ...) == 0 and 'no value' or nt), 'getenv')
+    end
+    if nt == 'string' and #s_match(name, '^%Z*') >= 32767 then return nil end
+    return real_getenv(name)
+  end
 
   local function low(p) return s_lower((s_gsub(p, '/', '\\'))) end
   local WDIR = ctx.DIR and ctx.DIR ~= '' and low(ctx.DIR) or nil
@@ -9509,10 +9670,10 @@ function M.install(ctx)
     -- (a loader that bundles the HD2 Lua Runtime sets these two, in either deploy order, and a mod handle of its gives the
     -- real stingray: a mod's own look-alike HD2Runtime goes on top of this, and nothing reaches the real ones)
     HD2Runtime = false, SharedLoader = false,
-    -- (and another loader that keeps its API, its game data and its hand-off note in the game's globals: those are its
-    -- own mods' and its own reach, past this space. Set before I install or after, they read as false here; a boot
-    -- script with full access still sees them)
-    MDL3 = false, HD2Data = false, MDL3Handoff = false,
+    -- (and another loader that keeps its API, its runtime, its game data and its hand-off note in the game's globals:
+    -- those are its own mods' and its own reach, past this space. Set before I install or after, they read as false
+    -- here; a boot script with full access still sees them)
+    MDL3 = false, HD2Data = false, MDL3Handoff = false, MDL = false,
   }
   local string_mt = getmetatable('')
   -- s:find(...) never sees a mod's string copy: the VM reads the one metatable all strings share, whose __index is the
@@ -9612,7 +9773,7 @@ function M.install(ctx)
     -- a field of a table a mod gets a copy of, or a capitalized global that's the same one. Only a value with an
     -- identity goes this way (a table, a function, a userdata): a plain one there (true, 2, a string) is hidden by its
     -- name alone, or every field and global holding that same value would read false or nothing in every mod)
-    for _, k in ipairs({ 'MDL3', 'HD2Data', 'MDL3Handoff' }) do
+    for _, k in ipairs({ 'MDL3', 'HD2Data', 'MDL3Handoff', 'MDL' }) do
       local v = rawget(G, k)
       if type(v) == 'table' then is_engine[v] = false
       elseif type(v) == 'function' or type(v) == 'userdata' then as_seen[v] = false
@@ -9943,6 +10104,8 @@ function M.install(ctx)
     end
     local os_c = {}
     if type(os_) == 'table' then for _, k in ipairs(OS_KEEP) do os_c[k] = os_[k] end end
+    if type(real_date) == 'function' then os_c.date = safe_date end
+    if type(real_getenv) == 'function' then os_c.getenv = safe_getenv end
     env.os = os_c
     -- package.loaded: the mod's own entries, and behind them (read only) the other addons' modules, from the loader
     -- (sb.module_of: a module, true while it starts or when it returned nothing, nil when it isn't running), so an
@@ -10330,9 +10493,13 @@ local USES = { ['Gui.rects'] = { 'Gui.rect', 'Vector3', 'Vector2', 'Color' },
 local LOBBY = { Steam = true, Friends = true, Network = true, SteamLobby = true }
 
 -- ctx: log(line), mod_log(owner, text), guarded(owner, key, fn, ...), fn_of(name), G (the game's globals),
--- frame() -> number, instance() -> the engine world's instance, DIR, util (gone, unit_refused, fresh, listed),
--- trusted(owner) -> its TRUSTED entry or nil, attach(owner, hooks) (the hooks the loader calls with the mod's own),
--- now() -> seconds; optional: notify(notice), missing(owner, list) (what a mod needs and I lack, for the mod list)
+-- frame() -> number, instance() -> the engine world's instance, DIR, VERSION (the loader's: the log and HD2Runtime's
+-- runtime), util (gone, unit_refused, fresh, listed, menu_open), trusted(owner) -> its TRUSTED entry or nil,
+-- attach(owner, hooks) (the hooks the loader calls with the mod's own), now() -> seconds; optional: notify(notice),
+-- missing(owner, list) (what a mod needs and I lack, for the mod list), hold_had(axis, size) (what my mouse hold found
+-- on that axis while it holds it; with a size, only when that's the hold's own), hold_look() (a mod's dead zones went
+-- back: the hold looks again), self_stopped(owner) (a mod switched itself off), named(owner, name) (a runtime mod's
+-- own name, for its menu entry)
 function M.install(ctx)
   local rt = {}
   local log, guarded, fn_of, util = ctx.log, ctx.guarded, ctx.fn_of, ctx.util
@@ -10466,7 +10633,10 @@ function M.install(ctx)
       end,
       __call = function(_, ...)
         if rec.state ~= 'active' then return refuse(rec, name, 'the mod is off') end
-        if holed(...) then return refuse(rec, name, 'nothing to work on (nil)') end
+        -- (IdString64 called with nothing at all reads as called with a nil, as its converters do)
+        if holed(...) or (name == 'IdString64' and select('#', ...) == 0) then
+          return refuse(rec, name, 'nothing to work on (nil)')
+        end
         return once(rec, name, ...)
       end,
     })
@@ -12810,7 +12980,7 @@ end
 local split = {}
 local starter_no_global = { CowboyBingusModLoader = true, HD2ModLoader = true, ModOptionsMenu = true, ModBindingsMenu = true,
   BingusRuntime = true, __boot_mod_loader = true, HD2Runtime = true, SharedLoader = true,
-  MDL3 = true, HD2Data = true, MDL3Handoff = true }   -- (another loader's own tables: off for mods, as in sandbox.lua)
+  MDL3 = true, HD2Data = true, MDL3Handoff = true, MDL = true }   -- (another loader's own tables: off for mods, as in sandbox.lua)
 local function fn_of(name)
   local sp = split[name]
   if sp == nil then
@@ -13962,6 +14132,11 @@ end
 -- the numbers of a color made by color() this frame (an engine Color is a temporary whose slot is used again in later
 -- frames, so a key kept from an earlier frame would be another color's)
 function draw.key_of(c) return color_frame == frame_no and draw.keys[c] or nil end
+-- a Color's alpha (its key's low byte) when it's one color() made this frame, a fractional one too; nil for a mod's own
+function draw.alpha_of(c)
+  local key = draw.key_of(c) or (color_frame == frame_no and draw.odd_keys[c])
+  return key and key % 256 or nil
+end
 local function ui_color(c, tint)
   local key = draw.key_of(c)
   if not key then
@@ -14696,7 +14871,8 @@ do
     if not g and nt.memo.adv == nt.adv and nt.again(str) then nt.memo_put(S, str, total) end
     return floor(total * size_of(px) / 100 + 0.5)
   end
-  function draw.nt_text(x, y, str, px, c, layer)
+  -- pass: one of a bold CJK text's two more draws (draw.bold_more), right after the draw it copies
+  function draw.nt_text(x, y, str, px, c, layer, pass)
     -- (x - x is 0 only for a finite number: all of these are numbers here, see text)
     if (x - x) + (y - y) + (px - px) ~= 0 or px <= 0 then return nil end
     local l, cc, which = layer or 900, c, 'main'
@@ -14716,8 +14892,13 @@ do
       if t.frame ~= frame_no then t.frame, t.n = frame_no, 0 end
     end
     -- (the same text as this slot's last one, in the same font: as shown then, without working it out again)
-    local raw, s0, again = str, t.slots[t.n + 1], nil
-    if s0 and s0.raw == raw and s0.gen == nt.gen then str = s0.str
+    local raw, s0, again, w0 = str, t.slots[t.n + 1], nil, nil
+    -- (a bold copy: shown and measured as the draw it copies, in the slot before its own, so its copies never count as
+    -- meeting a text again and a new text isn't kept. Another text there, or another font or size: worked out again,
+    -- nothing new kept)
+    local prev = pass and t.slots[t.n]
+    if prev and prev.raw == raw and prev.gen == nt.gen and prev.size == size then str, w0 = prev.str, prev.w
+    elseif s0 and s0.raw == raw and s0.gen == nt.gen then str = s0.str
     else
       -- (a glyph not measured yet was guessed: worked out again next time, not kept)
       local H = nt.memo_of('shown')
@@ -14728,7 +14909,7 @@ do
         nt.guessed = false
         str = shown(str)
         if nt.guessed then raw, again = nil, false
-        else
+        elseif not pass then
           again = nt.again(raw)
           if again and nt.memo.adv == nt.adv then nt.memo_put(H, raw, str) end
         end
@@ -14746,24 +14927,27 @@ do
     if s and ck and s.str == str and s.x == x and s.y == y and s.l == l and s.size == size and s.ck == ck then
       -- (kept while a glyph was guessed: measured again, and kept as shown once nothing is a guess)
       if s.raw == nil then
-        local w2, g = draw.nt_measured(str, px)
+        local w2, g = w0, false
+        if not w2 then w2, g = draw.nt_measured(str, px, not pass) end
         s.w, s.gen = w2, nt.gen
         if not g then s.raw = raw end
       end
-      return s.w
+      return s.w, s.cjk
     end
     if not draw.nt_loaded() then t.n = t.n - 1; return nil end
     local p = api('Vector3', x, y - nt.base * size / 100, l)
     if not p then t.n = t.n - 1; return nil end
     -- (a text that only moved: its width as the slot has it, worked out from the same text and size in this font with
-    -- nothing guessed)
+    -- nothing guessed; a bold copy: its draw's)
     local w, g
-    if s and s.raw ~= nil and s.str == str and s.size == size and s.gen == nt.gen then
-      w, g, nt.guessed = s.w, false, nt.guessed or false
+    if w0 or (s and s.raw ~= nil and s.str == str and s.size == size and s.gen == nt.gen) then
+      w, g, nt.guessed = w0 or s.w, false, nt.guessed or false
     else
-      w, g = draw.nt_measured(str, px, again)
+      w, g = draw.nt_measured(str, px, not pass and again)
     end
     if g then raw = nil end                              -- (a guessed width: measured again next time)
+    -- (whether the text has CJK in it, kept in its slot with the text: an unchanged text is never looked at again)
+    local cj = draw.cjk(str)
     if s then
       if s.refont then s.refont = nil; calls(t); t.drew = true end   -- (its first frame in a new font: held as a new one)
       local _, err = api('Gui.update_text', t.g, s.id, str, font_arg(nt.font), size, nt.MAT, p, cc)
@@ -14774,15 +14958,16 @@ do
         fail('a text could not be changed (' .. err .. ')', not key)
         return nil
       end
-      s.str, s.x, s.y, s.l, s.size, s.ck, s.w, s.raw, s.gen, s.px = str, x, y, l, size, ck, w, raw, nt.gen, px
+      s.str, s.x, s.y, s.l, s.size, s.ck, s.w, s.raw, s.gen, s.px, s.cjk = str, x, y, l, size, ck, w, raw, nt.gen, px, cj
     else
       calls(t)
       local id = api('Gui.text', t.g, str, font_arg(nt.font), size, nt.MAT, p, cc)
       if type(id) ~= 'number' then t.n = t.n - 1; fail('a text could not be made', not key); return nil end
-      t.slots[k] = { id = id, str = str, x = x, y = y, l = l, size = size, ck = ck, w = w, raw = raw, gen = nt.gen, px = px }
+      t.slots[k] = { id = id, str = str, x = x, y = y, l = l, size = size, ck = ck, w = w, raw = raw, gen = nt.gen, px = px,
+                     cjk = cj }
       t.drew = true
     end
-    return w
+    return w, cj
   end
   -- A new engine world instance for the main one: its text GUI is let go untouched, as every GUI of mine is then (one
   -- used after its world went away ends the game, and nothing tells a world that's gone from a new one in its place).
@@ -14904,7 +15089,8 @@ function draw.text_fast(g, x, y, str, px, c, layer)
     cx = cx + 6 * px
   end
 end
-local function text(x, y, str, px, c, layer)
+-- (pass: one of a bold CJK text's two more draws, draw.bold_more: its text is already translated)
+local function text(x, y, str, px, c, layer, pass)
   if not c then return 0 end
   -- Under my full screen menu (draw.cover: its lowest layer in the top world, while it's open) a text of the top world
   -- isn't drawn: the game's font draws over every rect of its world, so it would show through the menu. Measured all
@@ -14914,7 +15100,7 @@ local function text(x, y, str, px, c, layer)
      and ((lv >= TOP_FROM and lv - TOP_FROM < draw.cover) or (lv < TOP_FROM and draw.ui)) then
     return text_width(type(str) == 'string' and str or tostring(str), px)
   end
-  if draw.tr ~= draw.tr_id then str = draw.tr(str) end
+  if draw.tr ~= draw.tr_id and not pass then str = draw.tr(str) end
   -- PERF: an unchanged text in the game's font is its retained slot as it was, found before anything else is worked
   -- out. Once the frame's first text in a text GUI went through nt_text (t.frame), the font, the GUI and the world are
   -- settled for the frame, so a slot with the same text, place, layer, size and color only gives back its width. (Its
@@ -14927,23 +15113,29 @@ local function text(x, y, str, px, c, layer)
     if ck and draw.ui and not draw.raw then ck = -ck - 1 end
     if ck and t and t.frame == frame_no then
       local s = t.slots[t.n + 1]
-      if s and s.raw == str and s.gen == nt.gen and s.x == x and s.y == y and s.px == px and s.l == l and s.ck == ck
+      -- (raw is nil in a slot whose width was a guess: never a nil text's)
+      if s and s.raw ~= nil and s.raw == str and s.gen == nt.gen and s.x == x and s.y == y and s.px == px and s.l == l and s.ck == ck
          and s.size == 7 * px * 100 / nt.cap then
         -- (in the UI world the converted Color is still made in this call, as nt_text does)
         if draw.ui and lv < TOP_FROM and not draw.raw then ui_color(c) end
         local k = t.n + 1
         t.n = k
         if k > t.max then t.max = k end
+        if s.cjk and not pass then return draw.bold_more(s.w, x, y, str, px, c, layer) end
         return s.w
       end
     end
   end
   if type(str) == 'string' and type(x) == 'number' and type(y) == 'number' and type(px) == 'number'
      and (layer == nil or type(layer) == 'number') and draw.nt_on() then
-    local w = draw.nt_text(x, y, str, px, c, layer)
-    if w then return w end
+    local w, cj = draw.nt_text(x, y, str, px, c, layer, pass)
+    if w then
+      if cj and not pass then return draw.bold_more(w, x, y, str, px, c, layer) end
+      return w
+    end
     -- (a text the game font couldn't take draws in the pixel font, this call only)
   end
+  if pass then return 0 end                -- (a bold copy the game font couldn't take: its first draw stands alone)
   if type(str) == 'string' then str = draw.pixel_text(str) end
   if fast_rect and world.stable and type(str) == 'string' and type(x) == 'number' and type(y) == 'number'
      and type(px) == 'number' and (layer == nil or type(layer) == 'number') then
@@ -14965,6 +15157,42 @@ local function text(x, y, str, px, c, layer)
     cx = cx + 6 * px
   end
   return cx - x - px
+end
+-- Bold CJK text (always on, no row for it). The game's one font with CJK glyphs draws them in thin strokes, lighter
+-- than its digits and Latin letters, so a text drawn in the game's font with a CJK character in it (as translated) is
+-- drawn twice more, 1 px right and 1 px down (y grows upward: down is y - 1), in its layer, color and size. Whether a
+-- text has CJK is worked out once, when nt_text writes it into its slot (draw.cjk, kept as the slot's cjk), so an
+-- unchanged text makes no draw.cjk call, CJK or not. Each copy is a whole pass of its own through text, the cached
+-- check first, so it has a slot of its own kept from frame to frame like any text: every draw takes exactly one slot in
+-- every frame. (More draws inside one pass would take slots only in a frame that makes them, and every later text would
+-- land in another's slot.) One unit is one screen pixel wherever my text goes: the game's world at native and the top
+-- world (the UI world below native is the top world too) both have screen GUIs placed in screen pixels, my text GUIs
+-- beside them at a scale of 1. w: the first draw's width, given back as it is, so no layout moves. A text in the pixel
+-- font (no CJK glyphs there), or one only measured under my full screen menu (draw.cover), never gets here: it's drawn
+-- once. A copy that isn't served by its slot takes its shown text and width from the draw before it (nt_text's pass),
+-- so it never counts as meeting a text again: a counter's new text every frame still never fills nt_text's memos.
+-- CJK: a UTF-8 lead byte of U+3000-U+9FFF (CJK punctuation, kana, Bopomofo, compatibility Jamo, ideographs) or
+-- U+B000-U+DFFF (Hangul syllables, Jamo Ext-B); the first two bytes of U+1100-U+11FF (Hangul Jamo), U+2E80-U+2FFF
+-- (radicals, ideographic description), U+AC00-U+AFFF (the first Hangul syllables), U+F900-U+FAFF (compatibility
+-- ideographs) or U+FF00-U+FFBF (full and half width forms); the first three of U+A960-U+A97F (Hangul Jamo Ext-A),
+-- U+FE30-U+FE4F (compatibility forms) or U+FFC0-U+FFEF (the rest of the full and half width forms); or the first two of
+-- U+20000-U+3FFFF (the two ideograph planes, Ext B and up). Not the rest of U+A000-U+ABFF (Yi, Lisu, Vai, the Cyrillic
+-- and Latin extensions, Javanese, Cherokee and more) or U+FFF0-U+FFFF (Specials). Plain ASCII is one find: a lead byte
+-- \225-\240 comes first.
+function draw.cjk(str)
+  return str:find('[\225-\240]') ~= nil and (str:find('[\227-\233\235-\237]') or str:find('\234[\176-\191]')
+     or str:find('\239[\164-\171\188-\190]') or str:find('\225[\132-\135]') or str:find('\226[\186-\191]')
+     or str:find('\234\165[\160-\191]') or str:find('\239\184[\176-\191]') or str:find('\239\185[\128-\143]')
+     or str:find('\239\191[\128-\175]') or str:find('\240[\160-\191]')) ~= nil
+end
+-- the two more draws of a text draw.cjk said has CJK in it. A see-through one is drawn once: three draws would stack its
+-- alpha, and a dim or fading text would come out near solid. (A mod's own Color has no alpha I can read: it's solid.)
+function draw.bold_more(w, x, y, str, px, c, layer)
+  local a = draw.alpha_of(c)
+  if a and a < 255 then return w end
+  text(x + 1, y, str, px, c, layer, true)
+  text(x, y - 1, str, px, c, layer, true)
+  return w
 end
 
 -- the longest start of a text that fits a width (measured), for cutting it with '...' or wrapping it
@@ -16160,13 +16388,14 @@ function starter.rat_key(k, fn)
   if not (ok and type(i) == 'table') then return k .. '.kept' end
   return fmt('%s.kept:%s:%d', k, (tostring(i.short_src):gsub('%c', '?')), i.linedefined or 0)
 end
--- A mod a loader's stub runs may set a game callback the plain way ("function update(dt)"). That loader takes those over
--- by looking at its caller's environment, which under my boot is the stub's, so it never sees one: the mod's sits in the
--- game's globals, in place of mine. I put mine back and keep that one on the stub's row, called right after the stub's
--- own (call_boots). It's a small row of its own (of: the stub) with its own errors, so 20 of them or a hang stop that
--- callback alone, never the stub and every mod it runs, and its own crash key (starter.rat_key), so a crash in it gets a
--- first call's trace line, a skip takes that one alone, and starter.rat_skip doesn't hold the stub back for it. Its time
--- counts on the stub's row.
+-- A mod a loader's stub runs (Rat's or MDL3's) may set a game callback the plain way ("function update(dt)"), and code
+-- loaded with require sets it in the game's globals, in place of mine. (Rat's loader takes those over by looking at its
+-- caller's environment, which under my boot is the stub's, so it never sees one.) Left there, it would be the game's
+-- callback for the session and mine would never run again. I put mine back and keep that one on the stub's row, called
+-- right after the stub's own (call_boots). It's a small row of its own (of: the stub) with its own errors, so 20 of them
+-- or a hang stop that callback alone, never the stub and every mod it runs, and its own crash key (starter.rat_key), so a
+-- crash in it gets a first call's trace line, a skip takes that one alone, and a skip on it doesn't hold the stub back.
+-- Its time counts on the stub's row.
 function starter.rat_keep(b, k, fn)
   b.kept = b.kept or {}
   -- (the same one again is already on my list, stopped or not: a second row would run it twice, or bring back one I stopped)
@@ -16180,7 +16409,8 @@ function starter.rat_keep(b, k, fn)
     end
     return
   end
-  b.kept[#b.kept + 1] = { owner = b.owner, file = b.file, rat = true, of = b, errors = 0, on = true, hook = k, key = starter.rat_key(k, fn), fn = fn }
+  b.kept[#b.kept + 1] = { owner = b.owner, file = b.file, rat = b.rat, mdl3 = b.mdl3, of = b, errors = 0, on = true, hook = k,
+                          key = starter.rat_key(k, fn), fn = fn }
   log(fmt('%s: a mod it runs replaced the game\'s %s: I put mine back and run that one after its own', starter.boot_said(b), k))
 end
 -- (after each of a stub's calls: one of mine gone from the game's globals goes back, or the game never calls it again)
@@ -16204,7 +16434,7 @@ function starter.restore(mine, env, file, failed, row)
       elseif own == nil or own == starter.SEEDS[k] then
         rawset(env, k, now)
         log(fmt('%s replaced the game\'s %s (through code it loaded); I put mine back and run its %s as its own', file, k, k))
-      elseif row and row.rat then
+      elseif row and (row.rat or row.mdl3) then
         starter.rat_keep(row, k, now)
       else
         log(fmt('%s replaced the game\'s %s (through code it loaded) and has a %s of its own: I put mine back and run its own',
@@ -16220,7 +16450,7 @@ function starter.seeded(env, file, run, row)
   local mine = starter.callbacks()
   -- (a host that handed off holds the game's globals itself, with its own callbacks in them: none of that is mine to
   -- put back, or it and I take them from each other for the session)
-  if row and row.rat and not starter.handoff then row.mine = mine end
+  if row and (row.rat or row.mdl3) and not starter.handoff then row.mine = mine end
   local ok, r1, r2 = pcall(run)
   starter.restore(mine, env, file, not ok or (r1 == nil and r2 ~= nil), row)
   if not ok then error(r1, 0) end
@@ -16273,10 +16503,19 @@ end
 function starter.hosted(name)
   local f, state, _, row = starter.now_of(name)
   local left = f and (starter.rt_core(f) or starter.rt_mod(f))
-  local did = left and starter.host_did(name)
+  -- (or left to the stub of starter.mdl3_stub: its init, after this, starts it, and starter.mdl3_sweep asks again then)
+  local m3 = f and starter.mdl3_host and starter.mdl3_mod(f)
+  local did = (left or m3) and starter.host_did(name)
   if did == 'ran' or (state == 'running' and row and row.owner == name) then
     return { version = starter.head_version(f.src) }
   end
+  -- (a marked mod the host on top took first, switched off or refused there, is that host's, by the gates of
+  -- starter.one_addon: its lines below say so, not MDL3's; one that host started is met above)
+  if m3 and starter.not_mine(f) then m3 = nil end
+  if m3 and not did and not starter.mdl3_inited then
+    return nil, fmt('needs %s (left to MDL3, which starts it after this: retried then)', name), true
+  end
+  if m3 then return nil, fmt('needs %s (left to MDL3, which didn\'t start it)', name) end
   if left and not did and starter.rt_host and starter.rt_stub and not starter.swept then
     return nil, fmt('needs %s (left to %s, which starts after this: retried then)', name, starter.host_name()), true
   end
@@ -16877,9 +17116,13 @@ function starter.retry_what(name)
   local fp = name:match('^boot:(.+)$')
   if not fp then return svc.mod_title and svc.mod_title(name) or name end
   local ran = scan.ran
-  if ran and ran.fp == fp then return starter.rat_stub(ran.src) and starter.RAT or 'the boot script in ' .. ran.file end
+  if ran and ran.fp == fp then
+    return starter.rat_stub(ran.src) and starter.RAT or starter.mdl3_stub(ran.src) and starter.MDL3 or 'the boot script in ' .. ran.file
+  end
   for _, b in ipairs(found_boots) do
-    if b.fp == fp then return starter.rat_stub(b.src) and starter.RAT or 'the boot script in ' .. b.file end
+    if b.fp == fp then
+      return starter.rat_stub(b.src) and starter.RAT or starter.mdl3_stub(b.src) and starter.MDL3 or 'the boot script in ' .. b.file
+    end
   end
   return 'the boot script with fingerprint ' .. fp
 end
@@ -17070,6 +17313,13 @@ function starter.one_addon(r, seen)
         log(fmt('%s (%s): made for the HD2 Lua Runtime, whose own core is in %s: left to the loader that bundles it, not '
           .. 'started on my look-alike', r.name, r.file, starter.rt_host))
       end
+    elseif starter.mdl3_host and starter.mdl3_mod(r) then
+      -- (marked for the loader whose stub runs under me: that stub's init starts it, and the rows I make once that init
+      -- is over say how it went: starter.left_rows. r.mdl3_left: mine again if that stub doesn't run, and told so if its
+      -- init doesn't start it, starter.mdl3_sweep)
+      by, r.mdl3_left = true, true
+      starter.never(r.name, r.file, 'left to its loader', 'marked for MDL3: its boot stub starts it', 'addon')
+      log(fmt('%s (%s): marked @loader mdl3, and MDL3\'s boot stub runs under me: left to it, not started here', r.name, r.file))
     end
     -- one pcall each: a mod that breaks my start-up steps (an error object that can't be shown, say) stops only itself
     local ok, err = true, nil
@@ -17082,6 +17332,8 @@ function starter.one_addon(r, seen)
     -- a mod with the mark that I hold (its switch, the crash guard, a start that failed, a requirement), with a stub still
     -- to run: my read-only mark in package.loaded, or that stub's core would start what I hold, outside all of that
     if not by and starter.rt_stub and starter.rat_line(r) then pcall(starter.publish, r.name) end
+    -- (the same for a mod made for me that carries the other stub's mark: only my mark there keeps that stub off it)
+    if not by and starter.mdl3_host and starter.loader_mark(r) == 'mdl3' then pcall(starter.publish, r.name) end
   end
 end
 local function start_addons()
@@ -17094,6 +17346,8 @@ local function start_addons()
   starter.rt_host = nil
   local host = starter.handoff or starter.rat_boot()
   starter.rt_stub = not starter.handoff and host or nil
+  -- (the other stub under me, which starts its marked mods in its init: decided here too, by what will run)
+  starter.mdl3_host = starter.mdl3_boot()
   for _, r in ipairs(found_addons) do if host and starter.rt_core(r) then starter.rt_host = r.file end end
   for _, r in ipairs(services.order(found_addons)) do starter.one_addon(r, seen) end
 end
@@ -17510,7 +17764,8 @@ end
 -- The mark: in the comment lines the file starts with, in its first 4096 bytes, `@loader rat` on every `@loader` line
 -- and at least one of them. Any other value, or two that differ, is no mark. Where that loader's own reading still
 -- differs from this (a name or a first line it doesn't take, see host_sweep), it starts nothing, and the sweep does.
-function starter.rat_line(r)
+-- (loader_mark reads both marks I know, `rat` and `mdl3`, the same way: -> the one every `@loader` line gives, or false)
+function starter.loader_mark(r)
   local head = r.src and r.src:sub(1, 4096)
   if not head then return false end
   local at, marked = 1, false
@@ -17518,11 +17773,17 @@ function starter.rat_line(r)
     local line, nxt = head:match('^(%-%-[^\n]*)\n()', at)
     if not line then return marked end
     if line:find('^%-%- @loader%s') or line == '-- @loader' then
-      if not line:find('^%-%- @loader%s+rat%s*$') then return false end
-      marked = true
+      local v = line:match('^%-%- @loader%s+(%w+)%s*$')
+      if not (v == 'rat' or v == 'mdl3') or (marked and marked ~= v) then return false end
+      marked = v
     end
     at = nxt
   end
+end
+function starter.rat_line(r) return starter.loader_mark(r) == 'rat' end
+-- A mod left to the stub of starter.mdl3_stub while that stub runs (starter.mdl3_host): its mark, and not made for me
+function starter.mdl3_mod(r)
+  return not starter.for_me(r.src) and starter.loader_mark(r) == 'mdl3'
 end
 -- (r.swept: left to a host that turned out not to take it, host_sweep)
 function starter.rt_mod(r)
@@ -17565,7 +17826,9 @@ function starter.rat_stub(src)
   return sub(src, 1, 30) == '-- HD2 Shared Loader boot stub'
 end
 -- A skip on any of the stub's calls, its first run or a callback: the callbacks are what keep its mods going, so a stub
--- missing one is held back whole, and its mods stay on my look-alike.
+-- missing one is held back whole, and its mods stay mine (on my look-alike). MDL3's stub goes by the same in
+-- starter.mdl3_boot, and in boot_one but for a skipped init. A kept callback's skip is on its own key (starter.rat_key),
+-- never one of these.
 function starter.rat_skip(owner)
   if skip[owner .. '|load'] then return true end
   for k in pairs(starter.SEEDS) do if skip[owner .. '|' .. k] then return true end end
@@ -17585,12 +17848,34 @@ function starter.rat_boot()
     end
   end
 end
+-- Another loader's boot stub, which starts the mods marked for that loader in its init: I go by its first line alone.
+-- It's a plain boot script in every way (the crash guard, the watchdog, what it sets through the look-alikes): only its
+-- name, the marked mods I leave to it and a skipped callback holding it back whole (starter.rat_skip) are its own.
+starter.MDL3 = 'MDL3'
+function starter.mdl3_stub(src)
+  return sub(src, 1, 17) == '-- MDL3 boot stub'
+end
+-- Such a stub that really runs in this launch and gets its init, for start_addons, which comes before boot_one: not the
+-- boot the game already ran (a copy of it included), not one my crash guard keeps off, and not one with a skip on any
+-- of its calls (starter.rat_skip): its init is where it starts its marked mods, and its other callbacks keep them
+-- going (boot_one holds it back whole for a skip on one of those).
+function starter.mdl3_boot()
+  local ran = scan.ran
+  for _, b in ipairs(found_boots) do
+    if b ~= ran and starter.mdl3_stub(b.src) then
+      local fp = fingerprint(b.src)
+      local owner = 'boot:' .. fp
+      v1.boot(b.src, owner)
+      if not (ran and ran.fp == fp) and not off[owner] and not starter.rat_skip(owner) and loadstring(b.src) then return b end
+    end
+  end
+end
 -- Another mod loader's boot script (one with the __boot_mod_loader marker, or one that reads the deployed patches for
 -- "-- HD2-Addon:" mods itself) isn't run (boot_one): its init would start every addon a second time, outside my crash
--- guard and without the `chef` helpers my mods need. A loader's stub (starter.rat_stub) isn't one, whatever its text
--- comes to mention. Copies of this loader are already left out when the patches are read.
+-- guard and without the `chef` helpers my mods need. A loader's stub (starter.rat_stub, starter.mdl3_stub) isn't one,
+-- whatever its text comes to mention. Copies of this loader are already left out when the patches are read.
 function starter.other_loader(src)
-  if starter.rat_stub(src) then return false end
+  if starter.rat_stub(src) or starter.mdl3_stub(src) then return false end
   if src:find('__boot_mod_loader', 1, true) then return true end
   -- one that reads the patches for HD2-Addon mods itself
   local reads = src:find('HD2-Addon', 1, true) and src:find('9ba626afa44a3aa3', 1, true)
@@ -17779,18 +18064,20 @@ function starter.boot_one(b, seen)
     v1.boot(b.src, owner)
     -- (a loader's stub goes by its loader's name wherever a boot script's title shows, and in its why: the health file's
     -- rows have no title)
-    local rat = starter.rat_stub(b.src)
-    if rat then title = starter.RAT end
+    local rat, mdl3 = starter.rat_stub(b.src), starter.mdl3_stub(b.src)
+    if rat then title = starter.RAT elseif mdl3 then title = starter.MDL3 end
     if not chunk then
       starter.never(owner, b.file, 'not started', 'could not compile: ' .. tostring(cerr))
       log(fmt('could not compile %s: %s', starter.retry_what(owner), tostring(cerr)))
     elseif off[owner] then
-      starter.never(owner, b.file, 'kept off', (rat and starter.RAT .. ': ' or '') .. off[owner].why)
+      starter.never(owner, b.file, 'kept off', ((rat or mdl3) and title .. ': ' or '') .. off[owner].why)
       log(fmt('kept off: %s (%s)', starter.retry_what(owner), off[owner].why))
-    elseif rat and not skip[owner .. '|load'] and starter.rat_skip(owner) then
-      -- (a skipped callback holds it whole, as starter.rat_boot said: run, its core would start every marked mod I
-      -- didn't, one my crash guard keeps off or a switch holds among them. A skipped load goes on as any boot script's.)
-      starter.never(owner, b.file, 'kept off', starter.RAT .. ': a call of it is skipped after a crash')
+    elseif (rat or (mdl3 and not skip[owner .. '|init'])) and not skip[owner .. '|load'] and starter.rat_skip(owner) then
+      -- (a skipped callback holds it whole, as starter.rat_boot and starter.mdl3_boot said: run, it would start every
+      -- marked mod I didn't, one my crash guard keeps off or a switch holds among them, Rat's through its core and MDL3's
+      -- in its init. A skipped load goes on as any boot script's, and so does MDL3's skipped init: with no init it starts
+      -- no mod.)
+      starter.never(owner, b.file, 'kept off', title .. ': a call of it is skipped after a crash')
       log(fmt('kept off: %s (a call of it is skipped after a crash)', starter.retry_what(owner)))
     else
       -- its metatable locked, and known to the locked-down space as someone else's: no loader mod can reach the game's
@@ -17804,7 +18091,8 @@ function starter.boot_one(b, seen)
       -- its first run (its load) under the hang watchdog with the time a mod's start gets (dog.start), as an HD2-Boot
       -- mod's: an endless loop there is stopped, and it isn't started. Its row is the watchdog's owner; it joins the
       -- boot scripts only once it ran (off before then, so the watchdog's next frame doesn't stop it a second time).
-      local row = { owner = owner, file = b.file, env = env, errors = 0, on = true, title = title, why = rat and title or nil, rat = rat }
+      local row = { owner = owner, file = b.file, env = env, errors = 0, on = true, title = title, why = (rat or mdl3) and title or nil,
+                    rat = rat, mdl3 = mdl3 }
       local D = starter.dog
       local po, ps, pl, pn = D.enter(row, clock(), D.start)
       -- (what it sets through the game-wide look-alike is its own: svc.ctx.boot_owner. Not a loader's stub: what that runs
@@ -17818,14 +18106,14 @@ function starter.boot_one(b, seen)
       if not okl then ok, err = nil, ok end
       if err ~= nil and ok == nil then
         row.on = false
-        starter.never(owner, b.file, 'not started', (rat and starter.RAT .. ': ' or '') .. 'failed to run: ' .. tr.why(err))
+        starter.never(owner, b.file, 'not started', ((rat or mdl3) and title .. ': ' or '') .. 'failed to run: ' .. tr.why(err))
         log(fmt('%s failed to run: %s', starter.retry_what(owner), tr.why(err)))
       else
         boots[#boots + 1] = row
         -- full access, as the game would give it if it were deployed after me: locking it down would only
         -- break it (the file-mod installer swaps game files), and a boot that wants everything can take it anyway
-        log(fmt('running another mod\'s boot script too, with full access as the game gives any boot script: %s (%s)',
-          b.file, title))
+        log(mdl3 and fmt('running MDL3\'s boot stub too, with full access as the game gives any boot script: %s', b.file)
+          or fmt('running another mod\'s boot script too, with full access as the game gives any boot script: %s (%s)', b.file, title))
         starter.stays(owner, false)
         local okm, errm = pcall(starter.merger_note, b, title)
         if not okm then log('the file-mod merger check: ' .. tr.why(errm)) end
@@ -17963,12 +18251,15 @@ function starter.started_how()
 end
 -- How a boot row is named in my log: a boot-style mod by its name (one patch file can hold two), another mod's boot script
 -- by its patch file, a loader's stub by its loader's name
-function starter.boot_said(b) return (b.a and b.a.name) or (b.rat and starter.RAT) or 'the boot script in ' .. b.file end
+function starter.boot_said(b) return (b.a and b.a.name) or (b.rat and starter.RAT) or (b.mdl3 and starter.MDL3) or 'the boot script in ' .. b.file end
 -- A mod that waited for the sweep (a.wait, its row in addons or starter.unstarted): asked again, and started the launch's
--- way when its requirement is met now, else told for good with the words it has now.
+-- way when its requirement is met now, else told for good with the words it has now. Unless the answer can still change:
+-- what it waits for is left to a host or a stub whose turn hasn't come (host_sweep runs before MDL3's init, say). Then it
+-- keeps its wait and its words, and the later sweep asks it again.
 function starter.again(r, a, list, named)
   a.wait = nil
-  local rok, why = starter.requires_ok(r)
+  local rok, why, wait = starter.requires_ok(r)
+  if not rok and wait then a.wait = true; return end
   if not rok then
     a.why, svc.ctx.health_dirty = why, true
     log('not started: ' .. r.name .. ' ' .. why)
@@ -18040,6 +18331,65 @@ function starter.host_sweep()
     notices[#notices + 1] = { text = fmt('%d MOD(S) LEFT TO %s RUN HERE (SEE %s.LOG)', n, host:upper(), FILES:upper()), dur = 10 }
   end
 end
+-- The mods left to the stub of starter.mdl3_stub (r.mdl3_left), and the mods that wait for one of them
+-- (starter.hosted), once that stub's part is known. After the boots (late nil): a stub that didn't come to run (its
+-- first run raised an error, or the watchdog stopped it) never gets its init, so what I left to it is mine after all,
+-- started through the start loop with its crash trace lines, as host_sweep starts what it sweeps. (A stub whose init
+-- fails partway is left alone: a mod switched off there has no package.loaded entry either.) After its init (late
+-- true): a mod left to it that it didn't start says so (starter.left_out), and the waiting mods are asked again, a
+-- requirement first (starter.again). Start-up is over by then, so one that starts gets what a late start gets right
+-- after its start (starter.restart_one): svc.late_start, a boot-style mod's init, its first world past its first update.
+function starter.mdl3_sweep(late)
+  if not starter.mdl3_host then return end
+  if late then
+    starter.mdl3_inited = true
+  else
+    for _, b in ipairs(boots) do if b.mdl3 and b.on and not b.host then return end end
+    starter.mdl3_host = nil
+  end
+  for _, t in ipairs({ { found_addons, addons, 'name' }, { found_named, boots, 'owner' } }) do
+    local list, named, seen = t[2], t[1] == found_named, {}
+    for _, r in ipairs(services.order(t[1])) do
+      if not seen[r.name] then
+        seen[r.name] = true
+        local _, _, _, a = starter.now_of(r.name)
+        if r.mdl3_left and not late then
+          r.mdl3_left = nil
+          for i = #starter.unstarted, 1, -1 do
+            if starter.unstarted[i].name == r.name then table.remove(starter.unstarted, i) end
+          end
+          -- (this line stays ahead of the start: a start that ends the game has the reason right above it)
+          log(fmt('%s (%s): left to MDL3\'s boot stub, which didn\'t run: it\'s mine to start', r.name, r.file))
+          starter.one_addon(r, {})
+        elseif r.mdl3_left and starter.host_did(r.name) ~= 'ran' then
+          -- (after its init: one it didn't start is told so, as host_sweep tells what Rat's didn't run)
+          starter.left_out(r, starter.MDL3)
+        elseif a and a.wait then
+          if late then svc.ctx.late = r.name end
+          starter.again(r, a, named and starter.unstarted or list, named)
+          svc.ctx.late = nil
+          local row = list[#list]
+          if late and row ~= nil and row[t[3]] == r.name and row.on and (named or row.state == 'running') then
+            local o, err = pcall(svc.late_start, r.name)
+            if not o then log('after the late start of ' .. r.name .. ': ' .. tr.why(err)) end
+            local init = named and rawget(row.env, 'init')
+            if type(init) == 'function' then
+              local D = starter.dog
+              local po, ps, pl, pn = D.enter(row, clock())
+              local iok, ierr = guarded(r.name, 'init', pcall, init)
+              if iok == false then ierr = tr.why(ierr) end
+              D.leave(po, ps, pl, pn)
+              if iok == false then log(fmt('%s: init error: %s', r.name, ierr)) end
+            end
+            o, err = pcall(svc.late_world, r.name)
+            if not o then log('after the late start of ' .. r.name .. ': ' .. tr.why(err)) end
+            row.born = frame_no
+          end
+        end
+      end
+    end
+  end
+end
 -- Each mod another loader runs has an entry in my menu that says so, in either deploy order: a read-only row, no
 -- switch and no reset (svc.mod_left). Only one with no row of its own here: not a mod I started myself, whatever another
 -- loader's table says of it since. Titled by its header's @name, as a runtime mod titles itself. The HD2 Lua Runtime's
@@ -18058,19 +18408,25 @@ function starter.left_rows()
       local _, _, _, a = starter.now_of(r.name)
       local by, how
       if not a then by, how = starter.elsewhere_safe(r) end
-      if (by or (not a and starter.rt_host and starter.rt_mod(r))) and not starter.rt_core(r) then
+      -- (left to the stub of starter.mdl3_stub by one_addon itself, r.mdl3_left: a marked mod it found started or
+      -- switched off elsewhere first goes by that)
+      local m3 = not a and r.mdl3_left
+      if (by or m3 or (not a and starter.rt_host and starter.rt_mod(r))) and not starter.rt_core(r) then
         local t = r.src:sub(1, 4096):match('\n%-%- @name[ \t]+([^\r\n]+)')
         local k = not svc.own_name(r.name) and 0 or t and 2 or 1
         local file = (type(r.file) == 'string' and not r.file:find('^dev:')) and r.file or r.name
         local m = of_file[file]
         if not m then m = {}; of_file[file] = m; list[#list + 1] = m end
-        if not m.r or k > m.k or (k == m.k and r.name < m.r.name) then m.r, m.by, m.t, m.k, m.how = r, by, t, k, how end
+        if not m.r or k > m.k or (k == m.k and r.name < m.r.name) then m.r, m.by, m.t, m.k, m.how, m.m3 = r, by, t, k, how, m3 end
       end
     end
   end
   for _, m in ipairs(list) do
     local name, by = m.r.name, m.by
-    local host = starter.host_name(by)
+    -- (a mod left to the stub of starter.mdl3_stub: run by it once that stub's init gave it an entry in package.loaded
+    -- that isn't my mark, whatever another loader's table says; that stub is who it's left to either way)
+    if m.m3 then by, m.how = starter.host_did(name) == 'ran' and starter.MDL3 or nil, nil end
+    local host = starter.host_name(m.m3 and starter.MDL3 or by)
     if by and m.how == 'switched off' then
       svc.mod_left(name, 'Left to ' .. host .. ', switched off there', 'That loader\'s own menu has this mod switched off: switch it on there.')
     elseif by and starter.host_did(name) ~= 'no' then
@@ -18088,14 +18444,15 @@ local function start_boots()
     -- the boot that loaded me (the game ran it): only the callbacks it set before mine replaced them
     seen[top.fp] = true
     local owner, cb, n = 'boot:' .. top.fp, {}, 0
-    local rat = starter.rat_stub(top.src)
+    local rat, mdl3 = starter.rat_stub(top.src), starter.mdl3_stub(top.src)
+    local stub = rat and starter.RAT or mdl3 and starter.MDL3 or nil   -- (a loader's stub goes by its loader's name)
     for k, fn in pairs(scan.prev) do if type(fn) == 'function' then cb[k] = fn; n = n + 1 end end
     if off[owner] then
-      starter.never(owner, top.file, 'kept off', (rat and starter.RAT .. ': ' or '') .. off[owner].why)
+      starter.never(owner, top.file, 'kept off', (stub and stub .. ': ' or '') .. off[owner].why)
       log(fmt('kept off: %s (%s)', starter.retry_what(owner), off[owner].why))
     elseif n > 0 then
-      boots[#boots + 1] = { owner = owner, file = top.file, env = cb, errors = 0, on = true, title = rat and starter.RAT or top.title,
-                            why = rat and starter.RAT or nil, rat = rat, host = true }
+      boots[#boots + 1] = { owner = owner, file = top.file, env = cb, errors = 0, on = true, title = stub or top.title,
+                            why = stub, rat = rat, mdl3 = mdl3, host = true }
       log(fmt('running the callbacks %s set before it started me (%d)', starter.retry_what(owner), n))
       starter.stays(owner, false)
     end
@@ -18103,7 +18460,10 @@ local function start_boots()
   for _, b in ipairs(found_boots) do
     if b ~= top then
       local ok, err = pcall(starter.boot_one, b, seen)
-      if not ok then log('starting ' .. starter.boot_said({ rat = starter.rat_stub(b.src), file = tostring(b.file) }) .. ' failed: ' .. tr.why(err)) end
+      if not ok then
+        log('starting ' .. starter.boot_said({ rat = starter.rat_stub(b.src), mdl3 = starter.mdl3_stub(b.src), file = tostring(b.file) })
+          .. ' failed: ' .. tr.why(err))
+      end
     end
   end
 end
@@ -18426,6 +18786,19 @@ function starter.init(late)
     if starter.handoff then pcall(starter.dog.give) end
     st.busy = false
     if not ok then frame_error(err) end
+    -- (the stub I left marked mods to starts them in its init, just over: their rows, made before it, say now how it went.
+    -- svc.mod_left updates a row it already has)
+    if starter.mdl3_host then
+      ok, err = pcall(starter.left_rows)
+      if not ok then frame_error(err) end
+      -- (and the mods that waited for one of those are asked again, held and watched as the boots' init was)
+      st.busy = true
+      if starter.handoff then pcall(starter.dog.take) end
+      ok, err = pcall(starter.mdl3_sweep, true)
+      if starter.handoff then pcall(starter.dog.give) end
+      st.busy = false
+      if not ok then frame_error(err) end
+    end
   end
 end
 -- (the game's init: a call into mine. A host may keep it and call it later; from my first init on it does nothing.)
@@ -18781,6 +19154,8 @@ ok, err = pcall(start_named)
 if not ok then log('starting the boot-style scripts failed: ' .. tr.why(err)) end
 ok, err = pcall(start_boots)
 if not ok then log('starting the other boot scripts failed: ' .. tr.why(err)) end
+ok, err = pcall(starter.mdl3_sweep)
+if not ok then log('starting the mods left to MDL3\'s boot stub failed: ' .. tr.why(err)) end
 ok, err = pcall(starter.host_sweep)
 if not ok then log('the sweep after the boot scripts failed: ' .. tr.why(err)) end
 ok, err = pcall(starter.left_rows)

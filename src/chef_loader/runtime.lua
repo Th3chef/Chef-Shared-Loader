@@ -89,9 +89,13 @@ local USES = { ['Gui.rects'] = { 'Gui.rect', 'Vector3', 'Vector2', 'Color' },
 local LOBBY = { Steam = true, Friends = true, Network = true, SteamLobby = true }
 
 -- ctx: log(line), mod_log(owner, text), guarded(owner, key, fn, ...), fn_of(name), G (the game's globals),
--- frame() -> number, instance() -> the engine world's instance, DIR, util (gone, unit_refused, fresh, listed),
--- trusted(owner) -> its TRUSTED entry or nil, attach(owner, hooks) (the hooks the loader calls with the mod's own),
--- now() -> seconds; optional: notify(notice), missing(owner, list) (what a mod needs and I lack, for the mod list)
+-- frame() -> number, instance() -> the engine world's instance, DIR, VERSION (the loader's: the log and HD2Runtime's
+-- runtime), util (gone, unit_refused, fresh, listed, menu_open), trusted(owner) -> its TRUSTED entry or nil,
+-- attach(owner, hooks) (the hooks the loader calls with the mod's own), now() -> seconds; optional: notify(notice),
+-- missing(owner, list) (what a mod needs and I lack, for the mod list), hold_had(axis, size) (what my mouse hold found
+-- on that axis while it holds it; with a size, only when that's the hold's own), hold_look() (a mod's dead zones went
+-- back: the hold looks again), self_stopped(owner) (a mod switched itself off), named(owner, name) (a runtime mod's
+-- own name, for its menu entry)
 function M.install(ctx)
   local rt = {}
   local log, guarded, fn_of, util = ctx.log, ctx.guarded, ctx.fn_of, ctx.util
@@ -225,7 +229,10 @@ function M.install(ctx)
       end,
       __call = function(_, ...)
         if rec.state ~= 'active' then return refuse(rec, name, 'the mod is off') end
-        if holed(...) then return refuse(rec, name, 'nothing to work on (nil)') end
+        -- (IdString64 called with nothing at all reads as called with a nil, as its converters do)
+        if holed(...) or (name == 'IdString64' and select('#', ...) == 0) then
+          return refuse(rec, name, 'nothing to work on (nil)')
+        end
         return once(rec, name, ...)
       end,
     })

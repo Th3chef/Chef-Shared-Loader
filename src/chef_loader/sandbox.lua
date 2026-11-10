@@ -34,10 +34,10 @@
 -- me. Those run unrestricted (see loader.lua, "other mods' boot scripts").
 -- Plain Lua 5.1 (no goto, no bit ops), like the rest of the loader.
 
-local M = { version = '1.5.3' }
+local M = { version = '1.5.4' }
 
 local type, pairs, ipairs, error, tostring, select, rawget, pcall = type, pairs, ipairs, error, tostring, select, rawget, pcall
-local rawset = rawset
+local rawset, tonumber = rawset, tonumber
 local collectgarbage = collectgarbage
 local setmetatable, getmetatable = setmetatable, getmetatable
 local s_find, s_match, s_gsub, s_sub, s_lower, s_byte, s_gmatch, s_rep = string.find, string.match, string.gsub,
@@ -154,8 +154,8 @@ function M.engine_off(k)
 end
 -- Application keeps everything but what leaves the game: files the engine writes (a render target saved as a picture,
 -- a mesh exported, its own log restarted), the player's settings changed, applied or saved (user_settings.config), a
--- browser opened, and the performance HUD's command line. The names are the 7.2 game's (my engine probe 0.2.0 listed
--- all 70); the pattern (M.writes) catches one a game update adds that saves, writes, dumps, exports or captures. A deny
+-- browser opened, and the performance HUD's command line. The names are the game's (my engine probe listed all 70);
+-- the pattern (M.writes) catches one a game update adds that saves, writes, dumps, exports or captures. A deny
 -- list, not an allow list like Network's: Application is mostly reads and in-memory calls mods use (worlds,
 -- resolution, can_get, main_world, user_setting ...), and a read a game update renames mustn't vanish from mods.
 -- (chef.capture, utilities.lua, is how a mod with the grant saves a picture: the loader picks the file.)
@@ -287,6 +287,31 @@ function M.install(ctx)
     local ok, info = pcall(dbg.getinfo, M.install, 'S')
     if ok and type(info) == 'table' and type(info.source) == 'string' then sb.chunk = info.source end
   end
+  -- An argument error for a function of mine that stands in for one of Lua's C functions, worded as Lua's own check
+  -- words it: at the mod's line, by the name the mod called the function by, and for a call with a colon the object
+  -- isn't counted (a bad one is "calling 'x' on bad self (...)"). narg: the argument's place, the object included.
+  -- own, colon: the function's own name and whether it's a method, for a call that leaves me nothing to read: a tail
+  -- call ('return os.date(f)'), where Lua's C function would still see the name. A call with no name at all (through
+  -- pcall, say) is '?', as it is for Lua.
+  local d_getinfo = type(dbg) == 'table' and type(dbg.getinfo) == 'function' and dbg.getinfo
+  local function bad_arg(narg, what, own, colon)
+    local name, method = own, colon
+    -- (level 3: the pcall, then me, then the function that called me; level 4 is what called that)
+    local ok, ar = pcall(d_getinfo, 3, 'n')
+    if ok and type(ar) == 'table' then
+      if ar.name then
+        name, method = ar.name, ar.namewhat == 'method'
+      else
+        local ok2, up = pcall(d_getinfo, 4, 'S')
+        if not (ok2 and type(up) == 'table' and up.what == 'tail') then name, method = '?', false end
+      end
+    end
+    if method then
+      narg = narg - 1
+      if narg == 0 then error('calling \'' .. name .. '\' on bad self (' .. what .. ')', 3) end
+    end
+    error('bad argument #' .. narg .. ' to \'' .. name .. '\' (' .. what .. ')', 3)
+  end
   -- A load reader's pieces, drained in code of its own: the watchdog leaves code under my chunk name running, and a
   -- reader from C (os.date, say) has no Lua frame for it to stop, so an endless one would spin in my code past it.
   -- -> the pieces, or nil when one isn't a string. (type comes in as an argument: this chunk has no globals of mine.)
@@ -319,11 +344,73 @@ function M.install(ctx)
     for k, v in pairs(rawget(mt, '__index')) do
       if type(k) ~= 'string' or s_sub(k, 1, 2) ~= '__' then methods[k] = v end
     end
+    -- (the game's C runtime ends the game on the spot, past any pcall, my watchdog and my crash guard, on a buffer size
+    -- it won't take: 'full' and 'line' need 2 to 2^31 - 1 bytes. Lua hands it whatever it's given.)
+    local real_setvbuf = methods.setvbuf
+    if type(real_setvbuf) == 'function' then
+      -- (the errors Lua's own checks would raise are raised here first, in the order it checks and in its words, so they
+      -- name the mod's line and the call it made, not mine: the handle, then the mode, read as C reads it, up to its
+      -- first zero byte, then the size, whose whole part is what C takes)
+      methods.setvbuf = function(...)
+        local fh, mode, size = ...
+        local kind = io_type(fh)
+        if kind == nil then bad_arg(1, 'FILE* expected, got ' .. (select('#', ...) == 0 and 'no value' or type(fh)), 'setvbuf', true) end
+        if kind == 'closed file' then error('attempt to use a closed file', 2) end
+        local mty = type(mode)
+        if mty ~= 'string' and mty ~= 'number' then
+          bad_arg(2, 'string expected, got ' .. (select('#', ...) < 2 and 'no value' or mty), 'setvbuf', true)
+        end
+        local m = s_match(tostring(mode), '^%Z*')
+        if m ~= 'no' and m ~= 'full' and m ~= 'line' then bad_arg(2, 'invalid option \'' .. m .. '\'', 'setvbuf', true) end
+        if size ~= nil and tonumber(size) == nil then bad_arg(3, 'number expected, got ' .. type(size), 'setvbuf', true) end
+        if m ~= 'no' and size ~= nil then
+          local n = tonumber(size)
+          if not (n >= 2 and n < 2147483648) then
+            bad_arg(3, 'the game\'s C runtime takes a buffer size from 2 to 2147483647', 'setvbuf', true)
+          end
+        end
+        return real_setvbuf(fh, mode, size)
+      end
+    end
     mt.__index = setmetatable({}, { __index = methods, __metatable = 'locked',
       __newindex = function() error('the file methods are off limits to Chef Shared Loader mods', 2) end })
     files_locked = true
   end
   if type(io_) == 'table' then pcall(lock_files, rawget(io_, 'stdout') or rawget(io_, 'stderr')) end
+  -- os.date and os.getenv as mods get them. Lua 5.1 hands both straight to the game's C runtime, which checks them and,
+  -- on a value it won't take, ends the game on the spot (no error any pcall, my watchdog or my crash guard could catch):
+  -- an os.date conversion its strftime doesn't have (%-d, %s, %l, a lone %E or %O or %#: Lua hands it two characters at a
+  -- time), a time before 1970 (a negative one, NaN, one too big for the runtime's own number), or an os.getenv name of
+  -- 32767 bytes or more. So a conversion has to be one of C89's or C99's (a Microsoft runtime from VS2015 on has them
+  -- all, and mods handed them to it before I checked anything, so they stay as they were), else it's an error at the
+  -- mod's line; a time outside 0 to the year 3000 gives nil, as the real os.date does for a
+  -- date it can't make; and so does a name that long for os.getenv. The errors Lua's own checks would raise are raised
+  -- here first, in its order and its words, so they name the mod's line and the function it called, not mine. C reads
+  -- a format or a name up to its first zero byte and a time by its whole part, and so do I: anything it takes, I take.
+  local real_date, real_getenv = type(os_) == 'table' and os_.date, type(os_) == 'table' and os_.getenv
+  local function safe_date(f, t)
+    local ft = type(f)
+    if ft ~= 'string' and ft ~= 'number' and f ~= nil then bad_arg(1, 'string expected, got ' .. ft, 'date') end
+    if t ~= nil then
+      local n = tonumber(t)
+      if n == nil then bad_arg(2, 'number expected, got ' .. type(t), 'date') end
+      if not (n > -1 and n < 32535216000) then return nil end
+    end
+    -- (%% pairs out first, as the C loop takes them, then every % left must lead a conversion the runtime has)
+    if ft == 'string' and s_find((s_gsub(s_match(f, '^%Z*'), '%%%%', '')), '%%[^aAbBcCdDeFgGhHIjmMnprRStTuUVwWxXyYzZ]') then
+      bad_arg(1, 'a conversion the game\'s C runtime doesn\'t have', 'date')
+    end
+    return real_date(f, t)
+  end
+  local function safe_getenv(...)
+    local name = ...
+    local nt = type(name)
+    if nt ~= 'string' and nt ~= 'number' then
+      bad_arg(1, 'string expected, got ' .. (select('#', ...) == 0 and 'no value' or nt), 'getenv')
+    end
+    if nt == 'string' and #s_match(name, '^%Z*') >= 32767 then return nil end
+    return real_getenv(name)
+  end
 
   local function low(p) return s_lower((s_gsub(p, '/', '\\'))) end
   local WDIR = ctx.DIR and ctx.DIR ~= '' and low(ctx.DIR) or nil
@@ -481,10 +568,10 @@ function M.install(ctx)
     -- (a loader that bundles the HD2 Lua Runtime sets these two, in either deploy order, and a mod handle of its gives the
     -- real stingray: a mod's own look-alike HD2Runtime goes on top of this, and nothing reaches the real ones)
     HD2Runtime = false, SharedLoader = false,
-    -- (and another loader that keeps its API, its game data and its hand-off note in the game's globals: those are its
-    -- own mods' and its own reach, past this space. Set before I install or after, they read as false here; a boot
-    -- script with full access still sees them)
-    MDL3 = false, HD2Data = false, MDL3Handoff = false,
+    -- (and another loader that keeps its API, its runtime, its game data and its hand-off note in the game's globals:
+    -- those are its own mods' and its own reach, past this space. Set before I install or after, they read as false
+    -- here; a boot script with full access still sees them)
+    MDL3 = false, HD2Data = false, MDL3Handoff = false, MDL = false,
   }
   local string_mt = getmetatable('')
   -- s:find(...) never sees a mod's string copy: the VM reads the one metatable all strings share, whose __index is the
@@ -584,7 +671,7 @@ function M.install(ctx)
     -- a field of a table a mod gets a copy of, or a capitalized global that's the same one. Only a value with an
     -- identity goes this way (a table, a function, a userdata): a plain one there (true, 2, a string) is hidden by its
     -- name alone, or every field and global holding that same value would read false or nothing in every mod)
-    for _, k in ipairs({ 'MDL3', 'HD2Data', 'MDL3Handoff' }) do
+    for _, k in ipairs({ 'MDL3', 'HD2Data', 'MDL3Handoff', 'MDL' }) do
       local v = rawget(G, k)
       if type(v) == 'table' then is_engine[v] = false
       elseif type(v) == 'function' or type(v) == 'userdata' then as_seen[v] = false
@@ -915,6 +1002,8 @@ function M.install(ctx)
     end
     local os_c = {}
     if type(os_) == 'table' then for _, k in ipairs(OS_KEEP) do os_c[k] = os_[k] end end
+    if type(real_date) == 'function' then os_c.date = safe_date end
+    if type(real_getenv) == 'function' then os_c.getenv = safe_getenv end
     env.os = os_c
     -- package.loaded: the mod's own entries, and behind them (read only) the other addons' modules, from the loader
     -- (sb.module_of: a module, true while it starts or when it returned nothing, nil when it isn't running), so an
