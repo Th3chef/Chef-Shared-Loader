@@ -1,5 +1,42 @@
 # Changelog
 
+## 1.5.4
+
+This will likely be the last update. Arrowhead recently announced they'll be banning mods, and the post was vague
+enough that it may cover Lua scripts too.
+
+**Users**
+- Chinese, Japanese and Korean text is now drawn bold. The game's only font with those characters draws them in thin
+  strokes, lighter than its numbers and Latin letters. Every text with them, in the loader's menu and in every mod
+  that draws text through the loader, now gets thicker strokes, with nothing to set. Text without them looks as
+  before.
+- MDL3 can run under the loader through its boot stub. Mods made for MDL3 are left to it instead of being started
+  twice, and F9 shows them as Run by MDL3 (or Left to MDL3, not running).
+- In the compact menu, a search too long for the header keeps its last letters in view, with "..." in front, so you
+  can see what you just typed and what Backspace erases.
+
+**Modders**
+- A `chef.text` call whose text (as translated) has CJK characters now draws it two more times, 1 px right and 1 px
+  down, in the same layer, color and size. It still returns the same width, so `chef.text_width`, centering and row
+  layouts don't move. Each extra draw uses its own text slot. A see-through text (alpha under 255) is drawn once.
+- `-- @loader mdl3` marks a mod for MDL3. When MDL3's boot stub (first line `-- MDL3 boot stub`) is deployed under the
+  loader and will run, the loader leaves the mod to it; with no stub, the stub held off by the crash guard, or a stub
+  that fails to load, the mark is ignored and the loader starts the mod. `HD2-Requires: chef-shared-loader` wins over
+  the mark. A mod whose `HD2-Requires:` names a mod left to MDL3 waits for the stub's init and starts once MDL3 has
+  started it. The stub runs as a plain boot script (full access, under the watchdog and crash guard) and is named MDL3
+  in logs and CRASH RECOVERY. A game callback that a mod it starts sets the plain way (`function update(dt)`) is put
+  back after each of the stub's calls and run right after the stub's own, as with Rat's stub. See "MDL3's boot stub"
+  in MODDING.md.
+- Once your mod has stopped, code of it that still runs (a function another mod holds) can't rename its entry
+  (`chef.title`), open a log (`chef.own_log`), spawn a unit or an effect (`chef.spawn`, `chef.particles`) or save a
+  table (`chef.save_table`): they give `the mod is off`, as `chef.save` already did. A paused mod's still work, and
+  `chef.call` still works for its stop calls.
+- `chef.save_table`'s reason for a failed save names the file only, not its folder (which has the Windows user name).
+- `bit` gives LuaJIT's answers for numbers of 2^51 and up too, so a hash written the LuaJIT way
+  (`h = bit.tobit(h * 16777619)`) matches what it gave before 7.2.0, and huge numbers no longer raise an error.
+- A mod writing another mod's shared name (`chef.share`) is logged once per pair of mods and name, at most 64 lines a
+  launch, instead of on every write.
+
 ## 1.5.3
 
 **Users**

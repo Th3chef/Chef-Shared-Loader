@@ -2,7 +2,7 @@
 
 ![Chef Shared Loader](media/gallery.png)
 
-**Download:** `Chef-Shared-Loader-1.5.3.zip` from the [latest release](https://github.com/Th3chef/Chef-Shared-Loader/releases/latest) (not the source code). **Mod makers:** [docs/MODDING.md](docs/MODDING.md).
+**Download:** `Chef-Shared-Loader-1.5.4.zip` from the [latest release](https://github.com/Th3chef/Chef-Shared-Loader/releases/latest) (not the source code). **Mod makers:** [docs/MODDING.md](docs/MODDING.md).
 
 **Install:** add the zip in your mod manager and enable it, **give it the highest priority** so it wins over every other
 mod (in Arsenal with "First mod highest priority", put it at the top of the list; with "Last mod highest priority", at
@@ -36,7 +36,7 @@ It replaces the game's `boot` script, finds every loader mod in the deployed pat
 own locked-down environment with crash guarding, shared services and drawing helpers. Any mod author can target it.
 The guide for mod makers is [docs/MODDING.md](docs/MODDING.md).
 
-- **Version:** 1.5.3
+- **Version:** 1.5.4
 - **Game:** Steam build 25988413 (2026-10-20) and later, while the game keeps loading `boot` from a patch as source
   and its `require` finds Lua resources in the deployed patches (the start-up stub's way in)
 - **Runtime:** Lua 5.1 only (`goto`, `\x` escapes and `LL` literals are not used anywhere)
@@ -219,6 +219,10 @@ end are all taken):
   font) once the game has it loaded, laid out by measured width, long notices wrapped. Each text is kept and only
   changed when it changes, so an open menu or monitor costs a few rects a frame, not hundreds. The pixel font is the
   fallback (before the font is loaded, if text calls fail, after a crash in one).
+  - **Bold CJK text** (always on, nothing to set): the game's Chinese, Japanese and Korean glyphs are thin, so every
+    text in the game's font with CJK characters in it (the loader's own and mods' `chef.text`, as translated) is drawn
+    twice more, 1 pixel right and 1 pixel down, for thicker strokes. Other texts, and the pixel font, are drawn once. HD2 Lua Runtime mods'
+    own `Gui.text` texts are drawn as they are.
 - **Notices:** the loader's messages on screen (a mod stopped, mods updated, a mod that starts when the menu closes) and
   mods' `chef.notify` ones are drawn centered on a dark plate under the game's logo, the first plate's top 18% down
   the screen, the next ones under it. A notice's time only starts once the game shows the ship or a mission (60 s at
@@ -500,6 +504,13 @@ A mod that ships its own `boot` (instead of `HD2-Boot`) would normally replace t
     a text editor's mark in front of that line, a resource not named what its first line says, or a dev mode file. A
     mod it blocked, or one that failed under it, has its entry and stays left. With Rat's Shared Loader on top it has
     run before this loader starts, and nothing is swept.
+  - **MDL3's boot stub** (its first line starts `-- MDL3 boot stub`) is one of these too, a plain one in every way (crash
+    guard, watchdog, callbacks). The log, CRASH RECOVERY, the health file and the performance monitor call it MDL3.
+    While it runs, the mods marked for it (`-- @loader mdl3`) are left to it and its `init` starts them; F9 lists each
+    as "Run by MDL3" once that `init` gave it a `package.loaded` entry, else "Left to MDL3, not running". If the crash
+    guard holds the stub back, or skips its first run or its `init`, or its first run fails, this loader starts those
+    mods. A mod that requires one of them waits for that `init` and is asked again right after it. Nothing else is
+    swept: a mod with no entry after that `init` stays left.
 - **When it deploys after the loader:** the game runs only that mod's `boot`, and no loader mod runs, unless that
   `boot` is the loader's start-up stub. A mod author fixes it for good by shipping the stub as the mod's `boot` (or by
   porting the mod to `-- HD2-Boot:`); see "Carrying the stub" in [docs/MODDING.md](docs/MODDING.md).
@@ -591,7 +602,7 @@ The old place keeps a trace:
 ## Log reference
 
 **At start-up:**
-- `==== Chef Shared Loader 1.5.3 starting`
+- `==== Chef Shared Loader 1.5.4 starting`
 - When the log had passed 1 MB: `the last log passed 1 MB, so this one starts fresh; its launches are now at the end of
   chef_loader.old.log (N KB: ...)`, or `couldn't keep the last log's launches in chef_loader.old.log (<why>); this log
   starts fresh as before`.
@@ -609,7 +620,7 @@ The old place keeps a trace:
 - `the start-up stub could not start me before: <the line from chef_loader_stub.txt>`
 - `options menu: F9, or the controller's touchpad / View held 2 s on the ship (to change the key without the menu: ...)`
   (the controller part only while "Controller in this menu" is on its first choice).
-- `mods run locked down: ... (sandbox 1.5.3)`, and on the first launch after the move,
+- `mods run locked down: ... (sandbox 1.5.4)`, and on the first launch after the move,
   `moved from %LOCALAPPDATA% ...`; `set aside in %LOCALAPPDATA% ...` when a file there differed from the one in the new
   place; `the log could not open in %APPDATA%\Arrowhead\Helldivers2 ...` on a launch that logs in the old place.
 - `hang watchdog: on (a mod's call over 3 s, or its start at launch over 10 s, is stopped and the mod switched off)`, or
@@ -659,11 +670,14 @@ The old place keeps a trace:
 - `options reset to defaults: <mod> (<n> row(s))`
 
 **Other boots:**
-- `running another mod's boot script too, with full access ...` (for Rat's boot stub, ending in `(Rat's Shared Loader)`)
+- `running another mod's boot script too, with full access ...` (for Rat's boot stub, ending in `(Rat's Shared Loader)`),
+  or `running MDL3's boot stub too, with full access as the game gives any boot script: <patch>`
 - `the boot script in <patch>: <callback> error: ...`, `the boot script in <patch> stopped after <n> errors`, `could not
   compile the boot script in <patch>: ...`, `kept off: the boot script in <patch> (...)` and `running the callbacks the boot
   script in <patch> set before it started me (<n>)`; Rat's boot stub is named `Rat's Shared Loader` in place of `the boot
-  script in <patch>` in each
+  script in <patch>` in each, and MDL3's boot stub `MDL3`
+- `<mod> (<patch>): marked @loader mdl3, and MDL3's boot stub runs under me: left to it, not started here`, then, when
+  that stub's first run fails, `<mod> (<patch>): left to MDL3's boot stub, which didn't run: it's mine to start`
 - `kept off: Rat's Shared Loader (a call of it is skipped after a crash)`: the crash guard skips one of its own callbacks,
   so the stub isn't run in this launch
 - `<loader>'s boot script is in <patch>, below mine: not run, it would start every addon a second time; ...`, or
@@ -747,7 +761,7 @@ ending with `| options menu not opened yet: F9 ...` from 3 minutes in until the 
 ## Test builds and release builds
 
 `tools/build.py --test N` sets the loader's `TEST` line to N. Only a test build has dev mode (`chef_loader_dev.txt`)
-and the probe's 200k-step Lua timing loop, and its log starts `Chef Shared Loader 1.5.3 Test N starting`. A release
+and the probe's 200k-step Lua timing loop, and its log starts `Chef Shared Loader 1.5.4 Test N starting`. A release
 build (no `--test`) leaves `TEST` nil: no dev mode, no timing loop. Everything else is the same code.
 
 ## Source layout and build
@@ -807,7 +821,7 @@ Lua 5.1's limit of 200 active locals (about a dozen free), so new start-up code 
 - **Rosensterner:** the full screen menu look, its title picture, and the controller and mouse support in the options
   menu.
 - **MCTimeRL:** the report on what kept UTF-8 (Chinese) text out of the game's font, with a working translated build,
-  and the idea for language files.
+  the idea for language files, and the report on the game's thin CJK text.
 
 ## Support
 
