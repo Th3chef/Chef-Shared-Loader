@@ -179,7 +179,7 @@ Each mod's keys are its own: two mods can both save `size`.
 | Helper | What it does |
 |---|---|
 | `chef.share(name, value)`, `chef.shared(name)` | A value any mod can read by name. Use your mod's name in it (`'you.my_mod.data'`). It goes when the loader stops your mod, so nil means it isn't running; a mod started again shares it anew. Your own `handle.switch_off` isn't such a stop: `chef.share(name, nil)` first. |
-| `chef.on(event, fn)` | Calls `fn(...)` for every `emit` of `event`. Returns a function that ends the subscription (it's removed). A listener that errors 20 times is switched off, and a mod that stops loses its listeners. Once your mod has stopped, code of it that still runs (a function another mod holds) can add no new listener, `chef.on_change`, `chef.share` or `chef.after_startup`, and `chef.save` and `chef.set` give nil and `the mod is off` (a paused mod's still work). |
+| `chef.on(event, fn)` | Calls `fn(...)` for every `emit` of `event`. Returns a function that ends the subscription (it's removed). A listener that errors 20 times is switched off, and a mod that stops loses its listeners. Once your mod has stopped, code of it that still runs (a function another mod holds) can add no new listener, `chef.on_change`, `chef.share` or `chef.after_startup`, `chef.save` and `chef.set` give nil and `the mod is off`, and so do `chef.spawn`, `chef.particles` and `chef.own_log` (`chef.save_table` gives false and `the mod is off`; `chef.title` does nothing). A paused mod's still work, and `chef.call` always does: your stop calls run once the mod is off. |
 | `chef.emit(event, ...)` | Calls every listener; returns how many ran. |
 | `chef.require(name, want)` | The table another addon returned (its exports), when it runs and its `version` is `want` or newer; else nil and a reason. |
 
@@ -427,7 +427,8 @@ then runs under that loader, outside this loader's lockdown, its F9 switch and i
 read-only row, "Run by Rat's Shared Loader" (the host's name when another loader hosts it), with no switch and no reset.
 Mods it runs from one patch file share one row, the main mod's: not one with a generic name such as `core`.
 The mark is a `-- @loader rat` line among the comment lines the file starts with, in its first 4096 bytes. A second
-`@loader` line with another value makes it no mark at all. When that loader runs below this one, a marked mod it never
+`@loader` line with another value makes it no mark at all. (`-- @loader mdl3` is read the same way, for MDL3: see
+[MDL3's boot stub](#mdl3s-boot-stub).) When that loader runs below this one, a marked mod it never
 touched (its core never came up, or it doesn't read the mod as marked: see "The sweep after the boot scripts" in the
 README) starts on the look-alike after the boot scripts have run. On the look-alike:
 
@@ -596,6 +597,11 @@ you still call `chef.text` every frame, and a text that didn't change since the 
 that did is changed in place. What you didn't draw this frame is gone in the next. Lay text out with
 `chef.text_width` / `chef.text_fit` / `chef.text_wrap`, not a count of characters: letters are of different widths. The
 pixel font is used until the font is loaded, or if text calls fail; the same calls work either way.
+The game's Chinese, Japanese and Korean glyphs are thin, so a text in the game's font with CJK characters in it (as
+translated) is always drawn two more times, 1 px right and 1 px down, for thicker strokes; `chef.text` returns the same width as without it,
+and each pass uses its own text slot, so an unchanged text still costs no engine call. A see-through text (alpha under
+255) is drawn once, since the three draws would add up to a near solid one. HD2 Lua Runtime mods' own
+`Gui.text` texts are drawn as they are.
 
 Three things differ from the pixel font:
 - **Text is on top of shapes:** in the game's font, text draws over every rect, sprite and bitmap of the same screen
@@ -1052,7 +1058,7 @@ read of `..\something`; the other refusals here, `dofile`, `io.popen` and the re
   environment makes its own (`io`, `os`, `debug`, `require`, `loadstring`, `getfenv`, `_G`, the libraries ...) set to
   nil finds nothing behind it.
 - **Other loaders' own tables in the game's globals:** `__boot_mod_loader`, `SharedLoader`, `ChefSharedLoaderHandoff`,
-  and MDL3's `MDL3`, `HD2Data` and `MDL3Handoff` read as `false`, whether that loader set them before Chef Shared
+  and MDL3's `MDL3`, `MDL`, `HD2Data` and `MDL3Handoff` read as `false`, whether that loader set them before Chef Shared
   Loader started or later, and `chef.call` doesn't reach them (`nil, 'missing'`). `HD2Runtime` and the look-alikes of
   `CowboyBingusModLoader`, `HD2ModLoader`, `ModOptionsMenu`, `ModBindingsMenu` and `BingusRuntime` are your mod's own,
   never another loader's. A boot script with full access still sees what other loaders set.
@@ -1063,6 +1069,11 @@ read of `..\something`; the other refusals here, `dofile`, `io.popen` and the re
   `pcall`, so an error raised in a `gsub` callback reaches your `xpcall` handler after `gsub` has returned: the error
   text keeps its own line, but a `debug.traceback` there shows a frame of the loader's and then your `gsub` call, not
   your callback.
+- **Values the game's C runtime ends the game on:** `os.date` takes only C89's and C99's conversions (`%a %A %b %B
+  %c %C %d %D %e %F %g %G %h %H %I %j %m %M %n %p %r %R %S %t %T %u %U %V %w %W %x %X %y %Y %z %Z %%`). Another
+  (`%-d`, `%s`, `%l`, `%E...`, `%O...`, `%#...`) raises an error, and a
+  time below 0 or past the year 3000 (or NaN) gives `nil`. `os.getenv` gives `nil` for a name of 32767 bytes or more.
+  A file's `setvbuf('full' or 'line', size)` raises an error for a size under 2 or over 2147483647.
 - **Engine tables that aren't for mods** (in `stingray` and the globals alike; a table left out reads as `false` in
   the globals and `nil` in `stingray`):
   - `PluginManager` (native code), `Http` and `WebSocket`, and the `Localizer` (it ends the game);
@@ -1218,6 +1229,29 @@ end
   chef-shared-loader` is started here even when a list has it switched off. The lists are the tables your loader put in
   the game's globals before Chef Shared Loader started (as when it hands off); what's in them is read each time it
   decides.
+
+### MDL3's boot stub
+
+- **The stub:** a `boot` whose first line starts with exactly `-- MDL3 boot stub` (the first 17 bytes; the rest of its
+  text may mention anything) runs below Chef Shared Loader as one of its boot scripts, a plain one: full access, the
+  crash guard and the hang watchdog as for any other (see
+  [Compatibility with mods that still replace `boot`](#compatibility-with-mods-that-still-replace-boot)). The log, the
+  health file, CRASH RECOVERY and the performance monitor call it MDL3. A game callback that a mod it starts sets the
+  plain way (`function update(dt)`, which lands in the game's globals) is put back after each of the stub's calls and
+  run right after the stub's own, with its own errors and crash key, as for Rat's stub.
+- **The mark:** while that stub runs, an addon with a `-- @loader mdl3` line (read as `-- @loader rat` is: see
+  [Mods written for the HD2 Lua Runtime](#mods-written-for-the-hd2-lua-runtime)) isn't started by Chef Shared Loader.
+  The stub's `init` starts it; the log says `<mod> (<patch>): marked @loader mdl3, and MDL3's boot stub runs under me:
+  left to it, not started here`, and the health file `left to its loader`. With `-- HD2-Requires: chef-shared-loader`
+  too, Chef Shared Loader starts it. With no such stub deployed, or with the crash guard holding the stub back (kept off,
+  or its load or `init` skipped), the mark means nothing and the mod starts here as usual; so it does when the stub's
+  first run fails. A mod that `HD2-Requires` a mod left to the stub waits for the stub's `init` and is asked again right
+  after it.
+- **`package.loaded`:** before the stub's `init`, every mod Chef Shared Loader started, and every mod with both lines that
+  it holds (its F9 switch or crash guard), has an entry there: the stub skips those. A marked mod the stub starts should
+  leave an entry too (`require` does). After that `init`, F9 lists each mod left to it as one read-only row: "Run by MDL3"
+  when it has an entry that isn't Chef Shared Loader's own, else "Left to MDL3, not running" (a `package.preload` guard
+  alone isn't one).
 
 ### Mods made for Chef Shared Loader
 
